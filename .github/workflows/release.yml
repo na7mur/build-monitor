@@ -27,7 +27,8 @@ jobs:
         shell: pwsh
         run: |
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          choco upgrade innosetup -y --no-progress
+          if ($LASTEXITCODE) { exit 1 }
           & $iscc /Q installer\spine.iss
           if ($LASTEXITCODE) { exit 1 }
           New-Item -ItemType Directory out\spine | Out-Null

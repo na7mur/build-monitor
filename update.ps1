@@ -37,6 +37,12 @@ try {
         Remove-Item $file
         Say "The download of $latest did not match its published hash; not installed."; return
     }
+    # Only ever run Spine's installer: never an uninstaller or anything else, whatever the download is called.
+    $info = (Get-Item $file).VersionInfo
+    if ($info.ProductName.Trim() -ne 'Spine' -or $info.FileDescription.Trim() -notin 'Spine Setup', 'Spine') {
+        Remove-Item $file
+        Say "The download of $latest is not Spine's installer; not run."; return
+    }
     if ($CheckOnly) { Remove-Item $file; Say "Version $latest is available and verified."; return }
     Say "Updating $Current to $latest."
     Start-Process $file -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-'

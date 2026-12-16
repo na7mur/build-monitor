@@ -3,7 +3,9 @@
 **Spine by Red CodeK**: a lightweight build watcher that lets you and your AI see progress, catch the first error
 instantly, and find slow spots without reading logs. Created by na7mur.
 
-![The window during a build](docs/running.png)
+**[Download the latest release](../../releases/latest)** · Windows · no administrator rights · updates itself
+
+![The window during a build, with made-up data](docs/running.png)
 
 A small Windows program that watches your builds and tests and shows, live: the step it is on, roughly how long is left,
 the first error with the lines around it, and what is slow or stuck. It runs on your PC, on `127.0.0.1` only. No
@@ -13,10 +15,12 @@ It also gives AI coding tools such as Claude a cheap way to know what happened, 
 
 ## Get it
 
-1. Download `Spine-Setup.exe` from [Releases](../../releases) and run it. It installs for your user only, with no
+1. Download `Spine-Setup.exe` from the [latest release](../../releases/latest) and run it. It installs for your user only, with no
    administrator rights.
 2. Pick what you want: start when you sign in, a desktop shortcut, and **Connect Claude Code** (the MCP server, a skill
-   and a small status line above the prompt).
+   and a status line with a panel above the prompt).
+
+![The installer](docs/installer.png)
 
 Uninstall it from Windows **Installed apps**. It removes everything it added and asks before deleting your run history.
 `spine-windows.zip` is the same program without an installer. It is not code-signed, so Windows SmartScreen may ask you
@@ -40,7 +44,7 @@ update itself.
 The easiest way is to run a command through `check.py` (needs Python 3.10+):
 
 ```powershell
-python check.py run --in C:\code\my-project --name tests -- npm test
+python "$env:LOCALAPPDATA\Programs\Spine\check.py" run --in C:\code\my-project --name tests -- npm test
 ```
 
 It prints only the outcome, and the window shows the run live. The same `--name` gets a time estimate next time.
@@ -78,11 +82,14 @@ by themselves. `port` in `config.json` or `SPINE_PORT` picks another, and `SPINE
 
 ## Use it from Claude or another MCP client
 
-Tick **Connect Claude Code** in the installer (needs Python), then start a new Claude Code session. It adds the MCP
-server `spine`, a skill that teaches Claude how to use it, and a line above the prompt such as
-`Spine: building 62% · 3m left`. Click it to open the window. It makes no AI calls.
+Tick **Connect Claude Code** in the installer (needs Python), then start a new Claude Code session. You get:
 
-Claude can ask about a build at any moment, and can wait for the first error instead of reading logs or polling.
+- **A line above the chat box** with a coloured dot and the live state, such as `Spine · Building 62% · tests · 3m left`,
+  and whether this session's build is being watched.
+- **A panel** (click the line, or type `/spine-panel`): status card and progress bar, the steps, the first error, known
+  fixes, and buttons to run affected checks, open the full window or export the chat. None of this calls an AI model.
+- **The MCP server `spine` and a skill** that teaches Claude to use it, so Claude can wait for the first error instead of
+  reading logs or polling.
 
 | Tool | Gives |
 | --- | --- |
@@ -93,8 +100,8 @@ Claude can ask about a build at any moment, and can wait for the first error ins
 | `slow_spots` | what is slow now, usual step times, the last slow report |
 | `runs_history` | the last ten runs |
 | `watch_status` / `watch_log` | whether your build is being followed, and follow its log |
-
-The line above the prompt also says whether this session's build is being watched.
+| `affected_plan` | which checks the changed files need |
+| `remember_fix` | note what fixed the last failure |
 
 **Uses less of your AI plan:** Claude is woken when a run fails or ends instead of watching it; errors arrive as a short
 digest; Spine remembers what fixed an error and says so when it returns; and `python check.py affected` reruns only what
@@ -106,7 +113,7 @@ for the files too and they are saved as a separate zip. Nothing is uploaded.
 For another MCP client, add `python <install folder>\mcp_server.py` as a stdio server and give it
 `skill/spine/SKILL.md` as instructions.
 
-The server is read-only. Because the client may be someone else's service, it removes paths, file and test names,
+The server runs no commands; the only things it writes are Spine's own watch list and fix notes. Because the client may be someone else's service, it removes paths, file and test names,
 tokens, e-mail addresses, your user name, your `hide_words` and quoted source lines before answering. This is pattern
 matching, so treat it as a safety net, not a guarantee.
 
@@ -131,4 +138,5 @@ cargo build --release
 Copyright (c) 2026 Red CodeK and na7mur. **All rights reserved.** The source is public to read, not open source. You may use the
 official release for yourself. Copying, changing, redistributing or rebuilding it needs written permission, and using
 this code or its documentation to train AI models, or to have an AI reproduce it, is not permitted. See
-[LICENSE](LICENSE). To ask for permission, open an issue.
+[LICENSE](LICENSE). To ask for permission, open an issue. Security problems: see
+[SECURITY.md](SECURITY.md).

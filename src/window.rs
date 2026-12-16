@@ -24,7 +24,7 @@ const BUTTONS: [(&str, f32, f32); 4] = [
     ("Stop Spine", 320.0, 96.0),
 ];
 /// How many rows of a text page fit.
-const ROWS: usize = 23;
+const ROWS: usize = 21;
 
 struct State {
     data: PathBuf,
@@ -40,6 +40,10 @@ struct State {
     asked_ram: bool,
     /// Where the mouse is, while it is over the window.
     mouse: Option<(f32, f32)>,
+    /// The Claude session picked in the list; empty shows whichever reported last.
+    session: String,
+    menu: bool,
+    pinned: bool,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -212,6 +216,7 @@ fn rows(s: &State) -> Vec<(String, u32, bool)> {
 }
 
 /// Everything that can be clicked, as (x, y, width, height).  Drawing, the cursor and the hover use the same list.
+/// The first three are Web and the history arrows; then the tabs, the row under them, and the bottom buttons.
 fn targets() -> Vec<(f32, f32, f32, f32)> {
     let w = W as f32;
     let mut all = vec![
@@ -220,12 +225,56 @@ fn targets() -> Vec<(f32, f32, f32, f32)> {
         (w - 50.0, 14.0, 32.0, 30.0),
     ];
     all.extend((0..TABS.len()).map(|i| (24.0 + i as f32 * 99.0, 50.0, 95.0, 28.0)));
+    all.extend([PICKER, PIN, POPOUT]);
     all.extend(BUTTONS.iter().map(|&(_, x, width)| (x, 566.0, width, 34.0)));
     all
 }
 
+const PICKER: (f32, f32, f32, f32) = (24.0, 84.0, 232.0, 26.0);
+const PIN: (f32, f32, f32, f32) = (264.0, 84.0, 72.0, 26.0);
+const POPOUT: (f32, f32, f32, f32) = (344.0, 84.0, 72.0, 26.0);
+
+/// The choices in the session list: (session id, label).
+fn choices(s: &State) -> Vec<(String, String)> {
+    let mut out = vec![(String::new(), "Whichever reported last".to_string())];
+    for item in s.view["sessions"].as_array().into_iter().flatten().take(14) {
+        let id = item["id"].as_str().unwrap_or("").to_string();
+        let title = item["title"]
+            .as_str()
+            .filter(|t| !t.is_empty())
+            .unwrap_or("Claude");
+        let short_id: String = id.chars().take(4).collect();
+        out.push((id, format!("{title} \u{b7} {short_id}")));
+    }
+    out
+}
+
+fn item(i: usize) -> (f32, f32, f32, f32) {
+    (24.0, 114.0 + i as f32 * 28.0, W as f32 - 48.0, 28.0)
+}
+
+/// The job to show: the picked session's, else the latest.
+fn job_of(s: &State) -> &Value {
+    let jobs = s.view["jobs"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let found = jobs
+        .iter()
+        .find(|j| s.session.is_empty() || j["session"] == s.session.as_str());
+    found.unwrap_or(&Value::Null)
+}
+
 fn within(at: (f32, f32), r: (f32, f32, f32, f32)) -> bool {
     at.0 >= r.0 && at.0 <= r.0 + r.2 && at.1 >= r.1 && at.1 <= r.1 + r.3
+}
+
+fn clickable(s: &State, m: (f32, f32)) -> bool {
+    if s.menu {
+        (0..choices(s).len()).any(|i| within(m, item(i)))
+    } else {
+        targets().into_iter().any(|r| within(m, r))
+    }
 }
 
 fn hot(s: &State, x: f32, y: f32) -> bool {
@@ -241,7 +290,14 @@ fn frame(c: &Canvas, s: &State) {
     let w = W as f32;
     c.fill(0.0, 0.0, w, H as f32, 0.0, gdi::BG);
     c.text((24.0, 28.0), "Spine", 24.0, gdi::TEXT, true, true);
-    c.text((90.0, 31.0), "by nazmur", 13.0, gdi::DIM, false, true);
+    c.text(
+        (90.0, 31.0),
+        concat!("v", env!("CARGO_PKG_VERSION"), " \u{b7} by nazmur"),
+        13.0,
+        gdi::DIM,
+        false,
+        true,
+    );
     for r in targets().into_iter().take(3) {
         if s.mouse.is_some_and(|m| within(m, r)) {
             c.fill(r.0, r.1, r.2, r.3, 8.0, gdi::LINE);
@@ -275,7 +331,50 @@ fn frame(c: &Canvas, s: &State) {
             false,
         );
     }
+    let picked = choices(s)
+        .into_iter()
+        .find(|c| c.0 == s.session)
+        .map(|c| c.1);
+    let session = if s.session.is_empty() {
+        "Claude session: latest".to_string()
+    } else {
+        picked.unwrap_or_else(|| "That session has closed".to_string())
+    };
+    for (r, words, on) in [
+        (PICKER, format!("{} \u{25be}", short(&session, 30)), s.menu),
+        (PIN, "On top".into(), s.pinned),
+        (POPOUT, "Pop out".into(), false),
+    ] {
+        let over = hot(s, r.0 + 1.0, r.1 + 1.0);
+        c.fill(
+            r.0,
+            r.1,
+            r.2,
+            r.3,
+            8.0,
+            if on {
+                gdi::BLUE
+            } else if over {
+                gdi::LINE
+            } else {
+                gdi::CARD
+            },
+        );
+        c.text(
+            (r.0 + r.2 / 2.0, r.1 + 13.0),
+            &words,
+            12.0,
+            if on { 0x00FF_FFFF } else { gdi::TEXT },
+            false,
+            false,
+        );
+    }
     for (label, x, width) in BUTTONS {
+        let label = if label == "Stop Spine" && !s.online {
+            "Start Spine"
+        } else {
+            label
+        };
         let over = hot(s, x + 1.0, 567.0);
         c.fill(
             x,
@@ -339,10 +438,10 @@ fn job_card(c: &Canvas, job: &Value) {
         job["done"].as_u64().unwrap_or(0),
         job["total"].as_u64().unwrap_or(0),
     );
-    c.fill(24.0, 90.0, w - 48.0, 96.0, 14.0, gdi::CARD);
+    c.fill(24.0, 118.0, w - 48.0, 96.0, 14.0, gdi::CARD);
     let title = format!("Claude \u{b7} {}", job["title"].as_str().unwrap_or(""));
     c.text(
-        (42.0, 110.0),
+        (42.0, 138.0),
         &short(&title, 30),
         14.0,
         gdi::TEXT,
@@ -354,7 +453,7 @@ fn job_card(c: &Canvas, job: &Value) {
         .map(|l| format!(" \u{b7} about {} left", span(l)))
         .unwrap_or_default();
     c.text_right(
-        (w - 42.0, 110.0),
+        (w - 42.0, 138.0),
         &format!("{done} of {total}{left}"),
         13.0,
         gdi::DIM,
@@ -369,17 +468,29 @@ fn job_card(c: &Canvas, job: &Value) {
     let now = job["current"]
         .as_str()
         .unwrap_or(if done == total { "All done" } else { "" });
-    c.text((42.0, 166.0), &short(now, 54), 13.0, gdi::DIM, false, true);
+    c.text((42.0, 194.0), &short(now, 54), 13.0, gdi::DIM, false, true);
 }
 
 fn main_page(c: &Canvas, s: &State) {
     let w = W as f32;
-    let job = &s.view["jobs"][0];
-    let shows_job = job.is_object() && s.chosen.is_empty();
-    if shows_job {
+    let job = job_of(s);
+    // A picked session without a to-do list says so, rather than showing another session's.
+    let waiting = !s.session.is_empty() && !job.is_object();
+    let shows_job = (job.is_object() || waiting) && s.chosen.is_empty() && s.online;
+    if shows_job && job.is_object() {
         job_card(c, job);
+    } else if shows_job {
+        c.fill(24.0, 118.0, w - 48.0, 96.0, 14.0, gdi::CARD);
+        c.text(
+            (w / 2.0, 166.0),
+            "No to-do list in this session yet.",
+            14.0,
+            gdi::DIM,
+            false,
+            false,
+        );
     }
-    let top = if shows_job { 196.0 } else { 90.0 };
+    let top = if shows_job { 224.0 } else { 118.0 };
     let run = &s.view["run"];
     let state = run["state"].as_str().unwrap_or("");
     let (tone, title) = match state {
@@ -435,6 +546,9 @@ fn main_page(c: &Canvas, s: &State) {
                 / steps.len().max(1) as f64
         }
     } as f32;
+    if !s.online {
+        return;
+    }
     bar(c, top + 92.0, percent, tone);
 
     let mut y = top + 156.0;
@@ -443,7 +557,7 @@ fn main_page(c: &Canvas, s: &State) {
         .iter()
         .filter(|x| x["state"] != "done" || x["seconds"].as_f64().unwrap_or(0.0) >= 1.0)
         .collect();
-    let room = if shows_job { 6 } else { 10 };
+    let room = if shows_job { 4 } else { 9 };
     for item in shown.iter().skip(shown.len().saturating_sub(room)) {
         let kind = item["state"].as_str().unwrap_or("");
         let colour = match kind {
@@ -493,13 +607,39 @@ fn main_page(c: &Canvas, s: &State) {
 
 fn draw(c: &Canvas, s: &State) {
     frame(c, s);
+    if s.menu {
+        for (i, (id, label)) in choices(s).into_iter().enumerate() {
+            let r = item(i);
+            let over = s.mouse.is_some_and(|m| within(m, r));
+            c.fill(
+                r.0,
+                r.1,
+                r.2,
+                r.3 - 2.0,
+                6.0,
+                if over { gdi::LINE } else { gdi::CARD },
+            );
+            if id == s.session {
+                c.tick_mark(r.0 + 10.0, r.1 + 13.0, gdi::BLUE);
+            }
+            c.text(
+                (r.0 + 30.0, r.1 + 13.0),
+                &short(&label, 48),
+                13.0,
+                gdi::TEXT,
+                false,
+                true,
+            );
+        }
+        return;
+    }
     if s.tab == 0 {
         return main_page(c, s);
     }
     for (i, (line, colour, heading)) in rows(s).iter().skip(s.scroll).take(ROWS).enumerate() {
         let size = if *heading { 13.0 } else { 12.0 };
         c.text(
-            (24.0, 96.0 + i as f32 * 19.0),
+            (24.0, 124.0 + i as f32 * 19.0),
             line,
             size,
             *colour,
@@ -561,24 +701,66 @@ fn browser(port: u16) {
         .spawn();
 }
 
-fn press(s: &mut State, x: f32, y: f32) {
+/// Starts the monitor and waits a moment for it to answer.
+fn start_spine(data: &std::path::Path) -> bool {
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = Command::new(exe)
+            .arg("--background")
+            .creation_flags(0x0800_0000)
+            .spawn();
+    }
+    (0..20).any(|_| {
+        std::thread::sleep(Duration::from_millis(150));
+        ask(port(data), "GET", "/health").is_some_and(|b| b.contains("spine"))
+    })
+}
+
+fn pop_out() {
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = Command::new(exe).args(["--window", "--new"]).spawn();
+    }
+}
+
+fn press(window: HANDLE, s: &mut State, x: f32, y: f32) {
     let port = port(&s.data);
     let confirmed = s.asked_ram;
     s.asked_ram = false;
     s.said.clear();
     let w = W as f32;
-    if y < 46.0 {
+    let at = (x, y);
+    if s.menu {
+        s.menu = false;
+        if let Some((_, (id, _))) = choices(s)
+            .into_iter()
+            .enumerate()
+            .find(|(i, _)| within(at, item(*i)))
+        {
+            s.session = id;
+        }
+    } else if y < 46.0 {
         if x > w - 52.0 {
             step_history(s, false);
         } else if x > w - 90.0 {
             step_history(s, true);
         } else if x > w - 160.0 {
-            browser(port);
-            s.said = "Opened the full page in your browser".into();
+            // A page from a stopped monitor would be dead: start it first.
+            if ask(port, "GET", "/health").is_some() || start_spine(&s.data) {
+                browser(self::port(&s.data));
+                s.said = "Opened the full page in your browser".into();
+            } else {
+                s.said = "Spine did not start".into();
+            }
         }
     } else if (50.0..78.0).contains(&y) {
         s.tab = (((x - 24.0) / 99.0).max(0.0) as usize).min(TABS.len() - 1);
         s.scroll = 0;
+    } else if within(at, PICKER) {
+        s.menu = true;
+    } else if within(at, PIN) {
+        s.pinned = !s.pinned;
+        gdi::stay_on_top(window, s.pinned);
+    } else if within(at, POPOUT) {
+        pop_out();
     } else if (566.0..600.0).contains(&y) {
         match BUTTONS
             .iter()
@@ -610,9 +792,19 @@ fn press(s: &mut State, x: f32, y: f32) {
                 .into();
             }
             Some("Free RAM") => free_ram(s, port, confirmed),
-            Some("Stop Spine") => {
+            Some("Stop Spine") if s.online => {
                 let _ = ask(port, "POST", "/quit");
+                s.online = false;
                 s.said = "Spine stopped".into();
+            }
+            Some("Stop Spine") => {
+                s.online = start_spine(&s.data);
+                s.said = if s.online {
+                    "Spine started"
+                } else {
+                    "Spine did not start"
+                }
+                .into();
             }
             _ => {}
         }
@@ -660,7 +852,7 @@ unsafe extern "system" fn handle(window: HANDLE, message: u32, wp: usize, lp: is
                     (lp & 0xFFFF) as i16 as f32 / s.scale,
                     ((lp >> 16) & 0xFFFF) as i16 as f32 / s.scale,
                 );
-                press(s, x, y);
+                press(window, s, x, y);
             });
             redraw();
         }
@@ -674,7 +866,7 @@ unsafe extern "system" fn handle(window: HANDLE, message: u32, wp: usize, lp: is
                 let under = |m: Option<(f32, f32)>| {
                     m.and_then(|m| targets().into_iter().position(|r| within(m, r)))
                 };
-                let changed = under(s.mouse) != under(Some(at));
+                let changed = s.menu || under(s.mouse) != under(Some(at));
                 s.mouse = Some(at);
                 if changed {
                     redraw();
@@ -688,10 +880,7 @@ unsafe extern "system" fn handle(window: HANDLE, message: u32, wp: usize, lp: is
         }
         // The hand over anything clickable inside the window; the usual arrows and resize cursors elsewhere.
         0x0020 if lp & 0xFFFF == 1 => {
-            let over = with_state(|s| {
-                s.mouse
-                    .is_some_and(|m| targets().into_iter().any(|r| within(m, r)))
-            });
+            let over = with_state(|s| s.mouse.is_some_and(|m| clickable(s, m)));
             if over == Some(true) {
                 gdi::hand();
                 return 1;
@@ -721,8 +910,8 @@ unsafe extern "system" fn handle(window: HANDLE, message: u32, wp: usize, lp: is
 }
 
 /// Shows the window, or brings the open one forward.
-pub fn run(data: PathBuf) {
-    if gdi::focus("SpineWindow") {
+pub fn run(data: PathBuf, another: bool) {
+    if !another && gdi::focus("SpineWindow") {
         return;
     }
     let scale = gdi::start();
@@ -737,6 +926,9 @@ pub fn run(data: PathBuf) {
         chosen: String::new(),
         asked_ram: false,
         mouse: None,
+        session: String::new(),
+        menu: false,
+        pinned: false,
     });
     std::thread::spawn(move || poll(data));
     let shape = gdi::Shape {
@@ -745,6 +937,7 @@ pub fn run(data: PathBuf) {
         width: W,
         height: H,
         bare: false,
+        beside: if another { 1 } else { 0 },
     };
     gdi::run(&shape, scale, handle);
 }

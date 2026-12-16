@@ -7,12 +7,14 @@
   python check.py run [--in DIR] [--name LABEL] -- COMMAND...
                                       run a test or check so the monitor watches it, then print only what matters
   python check.py affected [--in DIR]  run only what the changed files need (.spine.json rules, or pytest by name)
+  python check.py resume [--in DIR]    continue the last failed or cut-off run: only what is unfinished
   python check.py fixed "NOTE"         remember what fixed the last failure; shown when it comes back
 Exit code: 0 fine, 1 an error or a stopped run, 2 nothing new before the time ran out.
 """
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import json
 import os
 import re
@@ -255,12 +257,102 @@ def from_monitor(log_name: str) -> dict | None:
     return None
 
 
-def run_watched(folder: str, command: list[str] | str, name: str = "") -> int:
+def tree_state(folder: str) -> str:
+    """A fingerprint of the code as it is now; empty outside git.  Finished steps only count while it is the same."""
+    out = b""
+    for args in (["rev-parse", "HEAD"], ["status", "--porcelain"], ["diff", "HEAD"]):
+        done = subprocess.run(["git", "-C", folder, *args], capture_output=True)
+        if done.returncode:
+            return ""
+        out += done.stdout
+    return hashlib.sha256(out).hexdigest()
+
+
+def checkpoints() -> dict:
+    try:
+        found = json.loads((DATA / "checkpoints.json").read_text("utf-8"))
+        return found if isinstance(found, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_checkpoint(key: str, entry: dict):
+    saved = checkpoints()
+    saved.pop(key, None)
+    saved[key] = entry
+    DATA.mkdir(parents=True, exist_ok=True)
+    spare = DATA / "checkpoints.tmp"
+    spare.write_text(json.dumps(dict(list(saved.items())[-40:]), indent=1), "utf-8")
+    os.replace(spare, DATA / "checkpoints.json")
+
+
+def reached(log: Path) -> tuple[list[str], list[str]]:
+    """(steps the log says finished, tests it says failed).  A build prints a step's time line once it succeeded."""
+    text = ""
+    for path in (log, log.with_suffix(".err")):
+        try:
+            text += path.read_text("utf-8", "replace") + "\n"
+        except OSError:
+            pass
+    steps = re.findall(r"^\[time\] (.+?): \d+:\d+", text, re.M)
+    failed = re.findall(r"^FAILED (\S+)", text, re.M) + re.findall(r"^test (\S+) \.\.\. FAILED", text, re.M)
+    return list(dict.fromkeys(steps)), list(dict.fromkeys(failed))
+
+
+def narrowed(command: list[str] | str, failed: list[str]) -> list[str] | str:
+    """The same command, running only what failed, where the test tool can do that."""
+    words = command if isinstance(command, str) else " ".join(command)
+    if not failed:
+        return command
+    if "pytest" in words and "--last-failed" not in words:
+        return f"{command} --last-failed" if isinstance(command, str) else [*command, "--last-failed"]
+    names = [f for f in failed if re.fullmatch(r"[\w:]+", f)][:30]
+    if "cargo" in words and "test" in words and "--" not in words.split() and names:
+        return f"{command} -- {' '.join(names)}" if isinstance(command, str) else [*command, "--", *names]
+    return command
+
+
+def resume(folder: str, name: str = "", dry: bool = False) -> int:
+    """Picks the last unfinished or failed run of this folder back up."""
+    here = str(Path(folder).resolve())
+    found = [(k, e) for k, e in checkpoints().items() if e.get("folder") == here and e.get("exit") != 0
+             and (not name or e.get("name") == name)]
+    if not found:
+        print("Nothing to resume here: the last run passed, or none was watched.")
+        return 0
+    key, entry = found[-1]
+    same = bool(entry.get("state")) and entry["state"] == tree_state(here)
+    done = entry.get("done", []) if same else []
+    command = narrowed(entry["command"], entry.get("failed", []))
+    shown = command if isinstance(command, str) else subprocess.list2cmdline(command)
+    print(f"resume: {shown}")
+    if done:
+        print("already done, skipped by scripts that read SPINE_DONE: " + ", ".join(done))
+    elif entry.get("done"):
+        print("The code changed since that run, so every step runs again.")
+    if entry.get("failed"):
+        print(f"{len(entry['failed'])} failed test(s) first. Run the whole check once before calling it done.")
+    if dry:
+        return 0
+    return run_watched(here, command, entry.get("name", ""), done, key)
+
+
+def run_watched(folder: str, command: list[str] | str, name: str = "", done: list[str] | None = None,
+                key: str = "") -> int:
     """The command's output goes to a log the monitor follows; the caller only gets the outcome."""
     (DATA / "runs").mkdir(parents=True, exist_ok=True)
     log = DATA / "runs" / f"check-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}.log"
     # The name ties this run to earlier ones like it, so the window can say how long is left.
     name = name or " ".join([Path(command[0]).stem] + [a for a in command[1:] if a != "-m"])
+    here = str(Path(folder).resolve())
+    key = key or f"{here}|{name}"
+    # Written before the run starts, so a run that is killed can still be resumed.
+    entry = {"folder": here, "name": name, "command": command, "state": tree_state(here), "done": done or [],
+             "failed": [], "exit": None, "when": time.strftime("%Y-%m-%d %H:%M")}
+    original = checkpoints().get(key, {}).get("command") if done is not None else None
+    if original:                                    # keep the full command, not the narrowed one
+        entry["command"] = original
+    save_checkpoint(key, entry)
     with open(log, "wb") as out, open(log.with_suffix(".err"), "wb") as err:
         out.write(f"[check] run: {name[:60]}\n".encode())
         out.flush()
@@ -268,11 +360,17 @@ def run_watched(folder: str, command: list[str] | str, name: str = "") -> int:
         shell = isinstance(command, str)            # a command line from the project's own rules
         args = command if shell else [shutil.which(command[0]) or command[0], *command[1:]]
         child = subprocess.Popen(args, shell=shell, cwd=folder, stdout=out, stderr=err,
-                                 env=dict(os.environ, PYTHONUNBUFFERED="1"))
+                                 env=dict(os.environ, PYTHONUNBUFFERED="1", SPINE_DONE=";".join(done or [])))
         print(f"watching: {log}", flush=True)
         code = child.wait()
     with open(log, "ab") as out:
         out.write(f"\n[check] exit {code}\n".encode())
+    steps, failures = reached(log)
+    # The state is taken again: a build may write files, and what was built is what counts.
+    entry.update(done=list(dict.fromkeys((done or []) + steps)), failed=failures, exit=code, state=tree_state(here))
+    save_checkpoint(key, entry)
+    if code and (entry["done"] or failures):
+        print("saved: `check.py resume` continues from here")
     seen = from_monitor(log.name) or {}
     failed = seen.get("tests", {}).get("failed", 0)
     print(f"exit {code}" + (f", {failed} test(s) failed" if failed else ""))
@@ -297,6 +395,10 @@ def main(argv: list[str]) -> int:
         print("Noted." if remember_fix(" ".join(argv[1:])) else "No recent failure to attach that to.")
         return 0
     ensure_running()
+    if argv[:1] == ["resume"]:
+        folder = argv[argv.index("--in") + 1] if "--in" in argv else os.getcwd()
+        name = argv[argv.index("--name") + 1] if "--name" in argv else ""
+        return resume(folder, name, "--dry" in argv)
     if argv[:1] == ["affected"]:
         return run_affected(argv[argv.index("--in") + 1] if "--in" in argv else os.getcwd())
     if argv[:1] == ["wait"]:

@@ -79,6 +79,16 @@ export const register: Register = on => {
     const refresh = async () => {
       if (!port || (await get(port, '/health'))?.app !== 'spine') port = await find()
       const status = port ? await get(port, '/status') : null
+      // Tells the window this session is running, so it can be picked there.
+      if (status) {
+        const hello = JSON.stringify({
+          s: await $.session.id(),
+          t: (await $.session.cwd()).split(/[\\/]/).filter(Boolean).at(-1) ?? '',
+        })
+        await $.http
+          .fetch(`http://127.0.0.1:${port}/session?d=${encodeURIComponent(hello)}`, { method: 'POST', headers: { 'X-Monitor': '1' } })
+          .catch(() => null)
+      }
       if (!status) return update($, view, () => null)
       const run = status.run
       const last = status.incidents?.filter((i: { severity: string }) => i.severity === 'error').at(-1)

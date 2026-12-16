@@ -949,7 +949,7 @@ impl Monitor {
         clean(
             json!({"run": data, "history": history, "incidents": incidents, "other_incidents": others,
                      "alerts": status["alerts"], "unlogged": status["unlogged"], "processes": status["processes"],
-                     "pc": status["pc"], "github": self.github.shown, "jobs": self.jobs.view(now()),
+                     "pc": status["pc"], "github": self.github.shown, "sessions": self.jobs.sessions(now()), "jobs": self.jobs.view(now()),
                      "github_repo": !self.config.github_repo.is_empty()}),
         )
     }

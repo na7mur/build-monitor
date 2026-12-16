@@ -116,6 +116,12 @@ Tick **Connect Claude Code** in the installer , then start a new Claude Code ses
 digest; Spine remembers what fixed an error and says so when it returns; and `python check.py affected` reruns only what
 your changes need (rules in `.spine.json`).
 
+**Resume instead of restarting:** `python check.py resume` picks up the last failed or cut-off run: failed tests first,
+and build scripts skip finished steps (see `examples/build.ps1`).
+
+**The window** shows its version, lists the Claude sessions running now, can stay on top, and "Pop out" opens a second
+one beside it to watch another build.
+
 **Export a chat:** type `/spine-export` in Claude Code to save the conversation as a text file for another reviewer. Ask
 for the files too and they are saved as a separate zip. Nothing is uploaded.
 

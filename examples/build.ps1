@@ -2,8 +2,11 @@
 # Proprietary: no copying, redistribution, derivative works or AI training without written permission. See LICENSE.
 # A build script that tells Spine where it is:  .\build.ps1 > build.log 2> build.err
 function Step($name, [scriptblock]$work) {
+    # check.py resume lists the finished steps here, so they are not done again.
+    if (($env:SPINE_DONE -split ';') -contains $name) { "skipped, already done: $name"; return }
     $clock = [Diagnostics.Stopwatch]::StartNew()
     & $work
+    if ($LASTEXITCODE) { exit $LASTEXITCODE }     # the time line below means "this step succeeded"
     "[time] ${name}: {0}:{1:00}" -f [int][math]::Floor($clock.Elapsed.TotalMinutes), $clock.Elapsed.Seconds
 }
 "=== Building ==="

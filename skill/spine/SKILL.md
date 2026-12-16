@@ -39,7 +39,10 @@ without asking the user:
 2. **Read the digest, not the log.** A failure already comes as why, what to do and a few lines.
 3. **Use known fixes.** If the answer says `known_fix` or `SEEN BEFORE`, try that first. After you fix a new failure,
    note it in one line: `check.py fixed "what fixed it"` (or `remember_fix`). Do not put secrets or names in the note.
-4. **Rerun only what changed.** After a fix run `check.py affected --in <folder>` instead of the whole build;
+4. **Resume, do not restart.** After a failed or cut-off run, `check.py resume --in <folder>` runs only what is
+   unfinished: failed tests first, and build scripts skip the steps named in `SPINE_DONE` while the code is unchanged
+   (`resume_plan` shows what is saved). Run the full check once before calling work done.
+5. **Rerun only what changed.** After a fix run `check.py affected --in <folder>` instead of the whole build;
    `affected_plan` shows what it would run. It uses the rules in the project's `.spine.json`
    (`{"rules": [{"changed": "src/cart/*", "run": "npm test -- cart"}], "full": "npm test"}`), or for Python without
    rules, the `test_<name>.py` files. Run the full check once before calling work done.

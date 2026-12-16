@@ -1,6 +1,6 @@
 ; Spine. Copyright (c) 2026 Red CodeK, part of Spine. All rights reserved.
 ; Proprietary: no copying, redistribution, derivative works or AI training without written permission. See LICENSE.
-#define Version "0.5.1"
+#define Version "0.6.0"
 #define Brand "Red CodeK"
 
 [Setup]
@@ -97,11 +97,16 @@ var
   Code: Integer;
   Exe: String;
   Window: HWND;
+  I: Integer;
 begin
   // The open window is a process of its own, and older versions do not close it on --stop.
-  Window := FindWindowByClassName('SpineWindow');
-  if Window <> 0 then
-    PostMessage(Window, $0010, 0, 0);
+  for I := 1 to 20 do
+  begin
+    Window := FindWindowByClassName('SpineWindow');
+    if Window = 0 then
+      break;
+    SendMessage(Window, $0010, 0, 0);
+  end;
   Exe := ExpandConstant('{app}\spine.exe');
   if not FileExists(Exe) then
     exit;

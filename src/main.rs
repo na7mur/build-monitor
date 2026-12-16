@@ -190,6 +190,10 @@ fn serve(mut stream: TcpStream, shared: &Shared, port: u16, started: f64) -> std
             open_window();
             json!({"ok": true})
         }
+        ("POST", "/session") => {
+            let ok = shared.lock().jobs.seen(&value, now());
+            json!({"ok": ok})
+        }
         ("POST", "/job") => {
             let ok = shared.lock().jobs.report(&value, now());
             shared.push();
@@ -284,7 +288,7 @@ fn main() {
         return;
     }
     if wanted("--window") {
-        window::run(data_folder());
+        window::run(data_folder(), wanted("--new"));
         return;
     }
     win::lower_priority();
@@ -302,7 +306,10 @@ fn main() {
         None => saved.into_iter().chain([first]).find(|&p| ours(p)),
     };
     if wanted("--stop") {
-        monitor_core::gdi::shut("SpineWindow");
+        // A side copy on a chosen port must not close the everyday windows.
+        if fixed.is_none() {
+            monitor_core::gdi::shut("SpineWindow");
+        }
         if let Some(port) = running {
             if let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) {
                 let _ = write!(

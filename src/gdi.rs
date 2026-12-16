@@ -114,7 +114,15 @@ extern "system" {
     fn SetForegroundWindow(w: HANDLE) -> i32;
     fn SetCursor(cursor: HANDLE) -> HANDLE;
     fn TrackMouseEvent(event: *mut TrackEvent) -> i32;
-    fn PostMessageW(w: HANDLE, m: u32, wp: usize, lp: isize) -> i32;
+    fn SetWindowPos(
+        w: HANDLE,
+        after: isize,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        flags: u32,
+    ) -> i32;
     fn AdjustWindowRectEx(r: *mut RECT, style: u32, menu: i32, ex: u32) -> i32;
 }
 #[link(name = "gdi32")]
@@ -396,6 +404,8 @@ pub struct Shape {
     pub height: i32,
     /// Without a Windows title bar, with rounded corners.
     pub bare: bool,
+    /// Placed this many window-widths right of centre, so a second window sits beside the first.
+    pub beside: i32,
 }
 
 /// Creates the window, centred, and runs its messages until it closes.
@@ -435,6 +445,10 @@ pub fn run(shape: &Shape, k: f32, handle: Proc) {
             (GetSystemMetrics(0) - width) / 2,
             ((GetSystemMetrics(1) - height) / 2).max(0),
         );
+        // Beside the first window, but never off the screen.
+        let x = (x + shape.beside * (width + 8))
+            .min(GetSystemMetrics(0) - width)
+            .max(0);
         let window = CreateWindowExW(
             0x0004_0000,
             class.as_ptr(),
@@ -522,14 +536,33 @@ pub fn watch_leave(window: HANDLE) {
     unsafe { TrackMouseEvent(&mut event) };
 }
 
-/// Asks an open window of this class to close.
+/// Closes every open window of this class (there can be several).
 pub fn shut(class: &str) {
     let class = wide(class);
-    // SAFETY: a live, terminated string; WM_CLOSE is a plain request.
+    // SAFETY: a live, terminated string; WM_CLOSE is a plain request, waited for so the next search moves on.
     unsafe {
-        let window = FindWindowW(class.as_ptr(), std::ptr::null());
-        if !window.is_null() {
-            PostMessageW(window, 0x0010, 0, 0);
+        for _ in 0..20 {
+            let window = FindWindowW(class.as_ptr(), std::ptr::null());
+            if window.is_null() {
+                break;
+            }
+            SendMessageW(window, 0x0010, 0, 0);
         }
     }
+}
+
+/// Keeps the window above the others, or lets it go behind them again.
+pub fn stay_on_top(window: HANDLE, on: bool) {
+    // SAFETY: our own live window; only its place in the stack changes.
+    unsafe {
+        SetWindowPos(
+            window,
+            if on { -1 } else { -2 },
+            0,
+            0,
+            0,
+            0,
+            0x0001 | 0x0002 | 0x0010,
+        )
+    };
 }

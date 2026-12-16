@@ -25,6 +25,8 @@ struct Job {
 pub struct Jobs {
     path: PathBuf,
     jobs: Vec<Job>,
+    /// (session, folder name, last heard from): the sessions the status line is running in.
+    open: Vec<(String, String, f64)>,
     /// How long finished steps took, newest last: where the time left comes from.
     took: Vec<f64>,
 }
@@ -47,6 +49,7 @@ impl Jobs {
         Jobs {
             path,
             jobs: vec![],
+            open: vec![],
             took,
         }
     }
@@ -112,6 +115,34 @@ impl Jobs {
         true
     }
 
+    /// A session saying it is there: {"s": session, "t": folder name}.
+    pub fn seen(&mut self, text: &str, now: f64) -> bool {
+        let Ok(v) = serde_json::from_str::<Value>(text) else {
+            return false;
+        };
+        let Some(session) = v["s"].as_str() else {
+            return false;
+        };
+        self.open.retain(|o| o.0 != session && now - o.2 < 30.0);
+        if self.open.len() < 20 {
+            let title = cut(v["t"].as_str().unwrap_or(""), 60).to_string();
+            self.open.push((cut(session, 80).to_string(), title, now));
+        }
+        true
+    }
+
+    /// Sessions heard from in the last half minute, in a steady order.
+    pub fn sessions(&self, now: f64) -> Value {
+        let mut list: Vec<&(String, String, f64)> =
+            self.open.iter().filter(|o| now - o.2 < 30.0).collect();
+        list.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        Value::Array(
+            list.iter()
+                .map(|o| json!({"id": o.0, "title": o.1}))
+                .collect(),
+        )
+    }
+
     /// The jobs worth showing, the latest first: unfinished ones for two hours, finished ones for ten minutes.
     pub fn view(&self, now: f64) -> Value {
         let typical = median(&self.took);
@@ -141,7 +172,7 @@ impl Jobs {
                     .map(|s| json!({"name": s.name, "state": s.state, "seconds": s.seconds.map(f64::round)}))
                     .collect();
                 Some(json!({
-                    "title": j.title, "done": done, "total": total, "left": left,
+                    "session": j.session, "title": j.title, "done": done, "total": total, "left": left,
                     "percent": (100.0 * (done as f64 + part) / total as f64).round(),
                     "current": current.map(|s| s.name.clone()), "steps": steps,
                 }))

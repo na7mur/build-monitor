@@ -535,6 +535,17 @@ impl Mcp {
                     && self.save_fixes(&known);
                 json!({"saved": saved})
             }
+            "resume_plan" => {
+                let saved: Map<String, Value> = read_text(&self.data.join("checkpoints.json"))
+                    .and_then(|t| serde_json::from_str(&t).ok())
+                    .unwrap_or_default();
+                let runs: Vec<Value> = saved
+                    .values()
+                    .filter(|e| e["exit"] != 0)
+                    .map(|e| json!({"name": e["name"], "when": e["when"], "done": e["done"], "failed": e["failed"]}))
+                    .collect();
+                json!({"unfinished": runs, "how": "In the project folder run: check.py resume (add --dry to see it first)."})
+            }
             "affected_plan" => {
                 let folder = Path::new(text("folder"));
                 if folder.is_dir() {
@@ -628,7 +639,13 @@ type Tool = (
     bool,
 );
 
-const TOOLS: [Tool; 10] = [
+const TOOLS: [Tool; 11] = [
+    (
+        "resume_plan",
+        "Runs that failed or were cut off, and what resuming would still have to do.",
+        None,
+        true,
+    ),
     (
         "build_status",
         "Where the current or last build is: state, step, percent, time left, step times, stalls.",

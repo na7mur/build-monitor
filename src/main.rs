@@ -315,6 +315,22 @@ fn main() {
         }
         return;
     }
+    // Two started at the same moment must not become two monitors: the second waits for the first and uses it.
+    if fixed.is_none() && !monitor_core::gdi::first("Local\\SpineMonitor") {
+        for _ in 0..50 {
+            std::thread::sleep(Duration::from_millis(100));
+            let saved = std::fs::read_to_string(data.join("port"))
+                .ok()
+                .and_then(|p| p.trim().parse().ok());
+            if saved.is_some_and(ours) {
+                if !wanted("--background") {
+                    open_window();
+                }
+                break;
+            }
+        }
+        return;
+    }
     // Something else may hold the port: take the next free one, unless the user chose it.
     let last = if fixed.is_some() {
         first

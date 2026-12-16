@@ -21,7 +21,8 @@ DefaultDirName={localappdata}\Programs\Spine
 DisableDirPage=yes
 DisableProgramGroupPage=yes
 DisableWelcomePage=yes
-DisableReadyPage=yes
+DisableReadyPage=no
+DisableFinishedPage=yes
 WizardStyle=modern dark
 WizardImageFile=..\assets\wizard.bmp
 WizardSmallImageFile=..\assets\small.bmp
@@ -38,17 +39,11 @@ CloseApplications=force
 RestartApplications=no
 
 [Messages]
-WizardSelectTasks=Spine
-SelectTasksDesc=by nazmur
-SelectTasksLabel2=A build monitor. Pick what you want, then press Install.
-ButtonNext=&Install
-FinishedHeadingLabel=Spine is ready
-FinishedLabel=It watches builds and tests in the background and keeps itself up to date.
-
-[Tasks]
-Name: startup; Description: "Start Spine when I sign in (no window)"
-Name: desktop; Description: "Add a desktop shortcut"; Flags: unchecked
-Name: claude; Description: "Connect Claude Code (MCP server, skill and status line; needs Python)"; Check: HasClaude
+; One page, one button: everything is set up and nothing is asked.
+WizardReady=Spine
+ReadyLabel1=by nazmur
+ReadyLabel2b=Press Install. Spine starts with Windows, keeps itself up to date and connects itself to Claude if Claude is on this PC (the connector needs Python).
+ButtonInstall=&Install
 
 [Files]
 Source: "..\target\release\spine.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -70,12 +65,12 @@ Type: files; Name: "{app}\claude-connect.ps1"
 
 [Icons]
 Name: "{userprograms}\Spine"; Filename: "{app}\spine.exe"
-Name: "{userdesktop}\Spine"; Filename: "{app}\spine.exe"; Tasks: desktop
-Name: "{userstartup}\Spine"; Filename: "{app}\spine.exe"; Parameters: "--background"; Tasks: startup
+Name: "{userstartup}\Spine"; Filename: "{app}\spine.exe"; Parameters: "--background"
 
 [Run]
-Filename: "{app}\spine.exe"; Parameters: "--connect-claude"; Flags: waituntilterminated; StatusMsg: "Connecting Claude Code..."; Tasks: claude
-Filename: "{app}\spine.exe"; Description: "Launch Spine now"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\spine.exe"; Parameters: "--connect-claude"; Flags: waituntilterminated; StatusMsg: "Connecting Claude..."
+; Opens Spine after a normal install; updates restart it quietly below.
+Filename: "{app}\spine.exe"; Flags: nowait skipifsilent
 
 [UninstallRun]
 Filename: "{app}\spine.exe"; Parameters: "--disconnect-claude"; Flags: waituntilterminated; RunOnceId: "claude"
@@ -86,11 +81,6 @@ Type: files; Name: "{app}\spine.exe.old"
 Type: files; Name: "{app}\connected.txt"
 
 [Code]
-function HasClaude: Boolean;
-begin
-  Result := DirExists(ExpandConstant('{%USERPROFILE}\.claude'));
-end;
-
 var
   WasRunning: Boolean;
 
@@ -195,7 +185,8 @@ procedure CurStepChanged(Step: TSetupStep);
 var
   Code: Integer;
 begin
-  if (Step = ssPostInstall) and (WasRunning or WizardSilent) then
+  // A normal install opens Spine from [Run]; only a quiet update starts it here.
+  if (Step = ssPostInstall) and WizardSilent then
     Exec(ExpandConstant('{app}\spine.exe'), '--background', '', SW_HIDE, ewNoWait, Code);
 end;
 

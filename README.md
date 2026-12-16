@@ -17,8 +17,9 @@ It also gives AI coding tools such as Claude a cheap way to know what happened, 
 
 1. Download `Spine-Setup.exe` from the [latest release](../../releases/latest) and run it. It installs for your user only,
    with no administrator rights, and closes a running copy by itself.
-2. Pick what you want on one screen: start when you sign in, a desktop shortcut, and **Connect Claude** (the MCP server,
-   a skill and a status line with a panel above the chat box). Then press Install.
+2. Press **Install**. That is all: Spine opens, starts with Windows, keeps itself up to date, and connects itself to
+   Claude if Claude is on this PC. In the desktop app, ordinary chats (any plan) can then ask it about your builds after a
+   restart of the app; in Claude Code you also get the line and panel above the chat box. The connector needs Python.
 
 Spine opens in its own small window (about 15 MB of memory): tabs for the current step, errors, details and slow spots,
 arrows to look at past runs, and buttons to open the log, copy a summary, free memory or stop it. "Web" opens the same

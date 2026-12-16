@@ -176,6 +176,22 @@ extern "system" {
     fn GdipDrawPath(g: HANDLE, pen: HANDLE, path: HANDLE) -> i32;
     fn GdipDrawLine(g: HANDLE, pen: HANDLE, x1: f32, y1: f32, x2: f32, y2: f32) -> i32;
 }
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateMutexW(security: *const c_void, owner: i32, name: *const u16) -> HANDLE;
+    fn GetLastError() -> u32;
+}
+
+/// True for the first process to claim the name; the claim lasts as long as that process.
+pub fn first(name: &str) -> bool {
+    let name = wide(name);
+    // SAFETY: a live, terminated name.  The handle is kept open on purpose until the process ends.
+    unsafe {
+        CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        GetLastError() != 183
+    }
+}
+
 #[link(name = "dwmapi")]
 extern "system" {
     fn DwmSetWindowAttribute(w: HANDLE, attribute: u32, value: *const c_void, size: u32) -> i32;

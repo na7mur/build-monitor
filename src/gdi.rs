@@ -1,0 +1,477 @@
+// Spine. Copyright (c) 2026 Red CodeK and na7mur. All rights reserved.
+// Proprietary: no copying, redistribution, derivative works or AI training without written permission. See LICENSE.
+
+//! The little drawing and window layer the installer and Spine's own window share: plain Windows, no libraries.
+// Window handles are opaque numbers from Windows that only Windows reads.
+#![allow(
+    non_snake_case,
+    clippy::upper_case_acronyms,
+    clippy::not_unsafe_ptr_arg_deref
+)]
+
+use std::ffi::c_void;
+
+pub type HANDLE = *mut c_void;
+pub type Proc = unsafe extern "system" fn(HANDLE, u32, usize, isize) -> isize;
+
+#[repr(C)]
+struct WNDCLASSW {
+    style: u32,
+    proc: Proc,
+    cls: i32,
+    wnd: i32,
+    instance: HANDLE,
+    icon: HANDLE,
+    cursor: HANDLE,
+    background: HANDLE,
+    menu: *const u16,
+    name: *const u16,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct RECT {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+#[repr(C)]
+struct PAINTSTRUCT {
+    dc: HANDLE,
+    erase: i32,
+    paint: RECT,
+    restore: i32,
+    update: i32,
+    reserved: [u8; 32],
+}
+#[repr(C)]
+#[derive(Default)]
+struct MSG {
+    window: usize,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    time: u32,
+    x: i32,
+    y: i32,
+}
+#[repr(C)]
+struct StartupInput {
+    version: u32,
+    callback: *const c_void,
+    no_thread: i32,
+    no_codecs: i32,
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn RegisterClassW(class: *const WNDCLASSW) -> u16;
+    fn CreateWindowExW(
+        ex: u32,
+        class: *const u16,
+        title: *const u16,
+        style: u32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        parent: HANDLE,
+        menu: HANDLE,
+        instance: HANDLE,
+        param: *const c_void,
+    ) -> HANDLE;
+    pub fn DefWindowProcW(w: HANDLE, m: u32, wp: usize, lp: isize) -> isize;
+    fn GetMessageW(msg: *mut MSG, w: HANDLE, min: u32, max: u32) -> i32;
+    fn TranslateMessage(msg: *const MSG) -> i32;
+    fn DispatchMessageW(msg: *const MSG) -> isize;
+    pub fn PostQuitMessage(code: i32);
+    fn BeginPaint(w: HANDLE, ps: *mut PAINTSTRUCT) -> HANDLE;
+    fn EndPaint(w: HANDLE, ps: *const PAINTSTRUCT) -> i32;
+    pub fn InvalidateRect(w: HANDLE, r: *const RECT, erase: i32) -> i32;
+    pub fn SetTimer(w: HANDLE, id: usize, ms: u32, f: *const c_void) -> usize;
+    fn LoadCursorW(instance: HANDLE, name: usize) -> HANDLE;
+    fn LoadIconW(instance: HANDLE, name: usize) -> HANDLE;
+    fn GetModuleHandleW(name: *const u16) -> HANDLE;
+    fn GetSystemMetrics(index: i32) -> i32;
+    fn SetProcessDPIAware() -> i32;
+    fn GetDC(w: HANDLE) -> HANDLE;
+    fn ReleaseDC(w: HANDLE, dc: HANDLE) -> i32;
+    fn SetWindowRgn(w: HANDLE, region: HANDLE, redraw: i32) -> i32;
+    fn SendMessageW(w: HANDLE, m: u32, wp: usize, lp: isize) -> isize;
+    fn ReleaseCapture() -> i32;
+    fn DestroyWindow(w: HANDLE) -> i32;
+    fn FindWindowW(class: *const u16, title: *const u16) -> HANDLE;
+    fn IsIconic(w: HANDLE) -> i32;
+    fn ShowWindow(w: HANDLE, cmd: i32) -> i32;
+    fn SetForegroundWindow(w: HANDLE) -> i32;
+    fn AdjustWindowRectEx(r: *mut RECT, style: u32, menu: i32, ex: u32) -> i32;
+}
+#[link(name = "gdi32")]
+extern "system" {
+    fn CreateCompatibleDC(dc: HANDLE) -> HANDLE;
+    fn CreateCompatibleBitmap(dc: HANDLE, w: i32, h: i32) -> HANDLE;
+    fn SelectObject(dc: HANDLE, o: HANDLE) -> HANDLE;
+    fn DeleteObject(o: HANDLE) -> i32;
+    fn DeleteDC(dc: HANDLE) -> i32;
+    fn BitBlt(
+        to: HANDLE,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        from: HANDLE,
+        sx: i32,
+        sy: i32,
+        op: u32,
+    ) -> i32;
+    fn CreateRoundRectRgn(l: i32, t: i32, r: i32, b: i32, w: i32, h: i32) -> HANDLE;
+    fn GetDeviceCaps(dc: HANDLE, index: i32) -> i32;
+    fn CreateFontW(
+        h: i32,
+        w: i32,
+        e: i32,
+        o: i32,
+        weight: i32,
+        italic: u32,
+        underline: u32,
+        strike: u32,
+        set: u32,
+        out: u32,
+        clip: u32,
+        quality: u32,
+        pitch: u32,
+        face: *const u16,
+    ) -> HANDLE;
+    fn SetTextColor(dc: HANDLE, colour: u32) -> u32;
+    fn SetBkMode(dc: HANDLE, mode: i32) -> i32;
+    fn SetTextAlign(dc: HANDLE, mode: u32) -> u32;
+    fn TextOutW(dc: HANDLE, x: i32, y: i32, text: *const u16, len: i32) -> i32;
+}
+#[link(name = "gdiplus")]
+extern "system" {
+    fn GdiplusStartup(token: *mut usize, input: *const StartupInput, output: *mut c_void) -> i32;
+    fn GdipCreateFromHDC(dc: HANDLE, g: *mut HANDLE) -> i32;
+    fn GdipDeleteGraphics(g: HANDLE) -> i32;
+    fn GdipSetSmoothingMode(g: HANDLE, mode: i32) -> i32;
+    fn GdipCreateSolidFill(argb: u32, brush: *mut HANDLE) -> i32;
+    fn GdipDeleteBrush(brush: HANDLE) -> i32;
+    fn GdipCreatePath(mode: i32, path: *mut HANDLE) -> i32;
+    fn GdipAddPathArc(path: HANDLE, x: f32, y: f32, w: f32, h: f32, start: f32, sweep: f32) -> i32;
+    fn GdipClosePathFigure(path: HANDLE) -> i32;
+    fn GdipFillPath(g: HANDLE, brush: HANDLE, path: HANDLE) -> i32;
+    fn GdipDeletePath(path: HANDLE) -> i32;
+    fn GdipCreatePen1(argb: u32, width: f32, unit: i32, pen: *mut HANDLE) -> i32;
+    fn GdipDeletePen(pen: HANDLE) -> i32;
+    fn GdipDrawPath(g: HANDLE, pen: HANDLE, path: HANDLE) -> i32;
+    fn GdipDrawLine(g: HANDLE, pen: HANDLE, x1: f32, y1: f32, x2: f32, y2: f32) -> i32;
+}
+#[link(name = "dwmapi")]
+extern "system" {
+    fn DwmSetWindowAttribute(w: HANDLE, attribute: u32, value: *const c_void, size: u32) -> i32;
+}
+
+pub const BG: u32 = 0x0F1115;
+pub const CARD: u32 = 0x181B22;
+pub const LINE: u32 = 0x2A2F3A;
+pub const TEXT: u32 = 0xE8EAF0;
+pub const DIM: u32 = 0x8B93A7;
+pub const TRACK: u32 = 0x21252F;
+pub const BLUE: u32 = 0x5B8CFF;
+pub const GREEN: u32 = 0x43C27A;
+pub const AMBER: u32 = 0xF0B64A;
+pub const RED: u32 = 0xFF5D6C;
+
+pub fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
+/// Draws in logical pixels; `k` is the screen's scaling.
+pub struct Canvas {
+    g: HANDLE,
+    dc: HANDLE,
+    k: f32,
+}
+
+impl Canvas {
+    fn path(&self, x: f32, y: f32, w: f32, h: f32, r: f32) -> HANDLE {
+        let (x, y, w, h) = (x * self.k, y * self.k, w * self.k, h * self.k);
+        let d = (2.0 * r * self.k).min(w).min(h).max(1.0);
+        let mut path: HANDLE = std::ptr::null_mut();
+        // SAFETY: path is created here and every call gets that live handle.
+        unsafe {
+            GdipCreatePath(0, &mut path);
+            GdipAddPathArc(path, x, y, d, d, 180.0, 90.0);
+            GdipAddPathArc(path, x + w - d, y, d, d, 270.0, 90.0);
+            GdipAddPathArc(path, x + w - d, y + h - d, d, d, 0.0, 90.0);
+            GdipAddPathArc(path, x, y + h - d, d, d, 90.0, 90.0);
+            GdipClosePathFigure(path);
+        }
+        path
+    }
+
+    pub fn fill(&self, x: f32, y: f32, w: f32, h: f32, r: f32, colour: u32) {
+        let path = self.path(x, y, w, h, r);
+        let mut brush: HANDLE = std::ptr::null_mut();
+        // SAFETY: live graphics and path; the brush and path are freed once.
+        unsafe {
+            GdipCreateSolidFill(0xFF00_0000 | colour, &mut brush);
+            GdipFillPath(self.g, brush, path);
+            GdipDeleteBrush(brush);
+            GdipDeletePath(path);
+        }
+    }
+
+    pub fn outline(&self, x: f32, y: f32, w: f32, h: f32, r: f32, colour: u32) {
+        let path = self.path(x, y, w, h, r);
+        let mut pen: HANDLE = std::ptr::null_mut();
+        // SAFETY: as in fill.
+        unsafe {
+            GdipCreatePen1(0xFF00_0000 | colour, self.k, 2, &mut pen);
+            GdipDrawPath(self.g, pen, path);
+            GdipDeletePen(pen);
+            GdipDeletePath(path);
+        }
+    }
+
+    pub fn tick_mark(&self, x: f32, y: f32, colour: u32) {
+        let mut pen: HANDLE = std::ptr::null_mut();
+        let k = self.k;
+        // SAFETY: live graphics; the pen is freed once.
+        unsafe {
+            GdipCreatePen1(0xFF00_0000 | colour, 2.0 * k, 2, &mut pen);
+            GdipDrawLine(self.g, pen, x * k, y * k, (x + 4.0) * k, (y + 4.0) * k);
+            GdipDrawLine(
+                self.g,
+                pen,
+                (x + 4.0) * k,
+                (y + 4.0) * k,
+                (x + 11.0) * k,
+                (y - 4.0) * k,
+            );
+            GdipDeletePen(pen);
+        }
+    }
+
+    /// Text centred on the point, or starting there when `left`.
+    pub fn text(
+        &self,
+        at: (f32, f32),
+        words: &str,
+        size: f32,
+        colour: u32,
+        bold: bool,
+        left: bool,
+    ) {
+        self.put(at, words, size, colour, bold, if left { 0 } else { 6 });
+    }
+
+    /// Text ending at the point.
+    pub fn text_right(&self, at: (f32, f32), words: &str, size: f32, colour: u32) {
+        self.put(at, words, size, colour, false, 2);
+    }
+
+    fn put(&self, at: (f32, f32), words: &str, size: f32, colour: u32, bold: bool, align: u32) {
+        let face = wide("Segoe UI");
+        let units: Vec<u16> = words.encode_utf16().collect();
+        let height = (size * self.k) as i32;
+        let bgr = ((colour & 255) << 16) | (colour & 0xFF00) | (colour >> 16);
+        // SAFETY: live DC; the font is selected, used and deleted here.
+        unsafe {
+            let weight = if bold { 700 } else { 400 };
+            let font = CreateFontW(
+                -height,
+                0,
+                0,
+                0,
+                weight,
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                5,
+                0,
+                face.as_ptr(),
+            );
+            let old = SelectObject(self.dc, font);
+            SetBkMode(self.dc, 1);
+            SetTextColor(self.dc, bgr);
+            SetTextAlign(self.dc, align);
+            let top = (at.1 * self.k) as i32 - (height as f32 * 0.66) as i32;
+            TextOutW(
+                self.dc,
+                (at.0 * self.k) as i32,
+                top,
+                units.as_ptr(),
+                units.len() as i32,
+            );
+            SelectObject(self.dc, old);
+            DeleteObject(font);
+        }
+    }
+}
+
+/// Starts drawing support and returns the screen's scaling.  Call once, before the window.
+pub fn start() -> f32 {
+    // SAFETY: plain start-up calls with live out-parameters; the screen DC is released.
+    unsafe {
+        SetProcessDPIAware();
+        let mut token = 0usize;
+        let input = StartupInput {
+            version: 1,
+            callback: std::ptr::null(),
+            no_thread: 0,
+            no_codecs: 0,
+        };
+        GdiplusStartup(&mut token, &input, std::ptr::null_mut());
+        let screen = GetDC(std::ptr::null_mut());
+        let scale = GetDeviceCaps(screen, 88).max(96) as f32 / 96.0;
+        ReleaseDC(std::ptr::null_mut(), screen);
+        scale
+    }
+}
+
+/// Inside WM_PAINT: hands `draw` a canvas of `w` by `h` logical pixels, then shows it in one go.
+pub fn paint(window: HANDLE, w: i32, h: i32, k: f32, draw: impl FnOnce(&Canvas)) {
+    let mut ps = PAINTSTRUCT {
+        dc: std::ptr::null_mut(),
+        erase: 0,
+        paint: RECT::default(),
+        restore: 0,
+        update: 0,
+        reserved: [0; 32],
+    };
+    let (w, h) = ((w as f32 * k) as i32, (h as f32 * k) as i32);
+    // SAFETY: every handle is created here, used, and freed once; drawing is double buffered.
+    unsafe {
+        let screen = BeginPaint(window, &mut ps);
+        let dc = CreateCompatibleDC(screen);
+        let bitmap = CreateCompatibleBitmap(screen, w, h);
+        let old = SelectObject(dc, bitmap);
+        let mut g: HANDLE = std::ptr::null_mut();
+        GdipCreateFromHDC(dc, &mut g);
+        GdipSetSmoothingMode(g, 4);
+        draw(&Canvas { g, dc, k });
+        GdipDeleteGraphics(g);
+        BitBlt(screen, 0, 0, w, h, dc, 0, 0, 0x00CC_0020);
+        SelectObject(dc, old);
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+        EndPaint(window, &ps);
+    }
+}
+
+pub struct Shape {
+    pub class: &'static str,
+    pub title: &'static str,
+    pub width: i32,
+    pub height: i32,
+    /// Without a Windows title bar, with rounded corners.
+    pub bare: bool,
+}
+
+/// Creates the window, centred, and runs its messages until it closes.
+pub fn run(shape: &Shape, k: f32, handle: Proc) {
+    let (class, title) = (wide(shape.class), wide(shape.title));
+    // SAFETY: the class and title strings outlive the window, which lives until the loop ends.
+    unsafe {
+        let instance = GetModuleHandleW(std::ptr::null());
+        let window_class = WNDCLASSW {
+            style: 0x0002_0000,
+            proc: handle,
+            cls: 0,
+            wnd: 0,
+            instance,
+            // The icon build.rs put in the file, under number 2.
+            icon: LoadIconW(instance, 2),
+            cursor: LoadCursorW(std::ptr::null_mut(), 32512),
+            background: std::ptr::null_mut(),
+            menu: std::ptr::null(),
+            name: class.as_ptr(),
+        };
+        RegisterClassW(&window_class);
+        let style: u32 = if shape.bare { 0x9002_0000 } else { 0x10CA_0000 };
+        let mut r = RECT {
+            left: 0,
+            top: 0,
+            right: (shape.width as f32 * k) as i32,
+            bottom: (shape.height as f32 * k) as i32,
+        };
+        let (w, h) = (r.right, r.bottom);
+        if !shape.bare {
+            AdjustWindowRectEx(&mut r, style, 0, 0x0004_0000);
+        }
+        let (width, height) = (r.right - r.left, r.bottom - r.top);
+        let (x, y) = (
+            (GetSystemMetrics(0) - width) / 2,
+            ((GetSystemMetrics(1) - height) / 2).max(0),
+        );
+        let window = CreateWindowExW(
+            0x0004_0000,
+            class.as_ptr(),
+            title.as_ptr(),
+            style,
+            x,
+            y,
+            width,
+            height,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            instance,
+            std::ptr::null(),
+        );
+        if window.is_null() {
+            return;
+        }
+        if shape.bare {
+            let round = (36.0 * k) as i32;
+            SetWindowRgn(
+                window,
+                CreateRoundRectRgn(0, 0, w + 1, h + 1, round, round),
+                1,
+            );
+        } else {
+            // A dark title bar, to match.
+            let on: i32 = 1;
+            DwmSetWindowAttribute(window, 20, (&on as *const i32).cast(), 4);
+        }
+        SetTimer(window, 1, 16, std::ptr::null());
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+pub fn close(window: HANDLE) {
+    // SAFETY: our own live window.
+    unsafe { DestroyWindow(window) };
+}
+
+/// Lets a window without a title bar be moved by dragging it.
+pub fn drag(window: HANDLE) {
+    // SAFETY: our own window; the standard drag-by-client-area messages.
+    unsafe {
+        ReleaseCapture();
+        SendMessageW(window, 0x00A1, 2, 0);
+    }
+}
+
+/// Brings an open window of this class forward.  False when there is none.
+pub fn focus(class: &str) -> bool {
+    let class = wide(class);
+    // SAFETY: a live, terminated string; the handle is only passed back to Windows.
+    unsafe {
+        let window = FindWindowW(class.as_ptr(), std::ptr::null());
+        if window.is_null() {
+            return false;
+        }
+        if IsIconic(window) != 0 {
+            ShowWindow(window, 9);
+        }
+        SetForegroundWindow(window);
+        true
+    }
+}

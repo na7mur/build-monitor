@@ -1,6 +1,7 @@
 // Spine. Copyright (c) 2026 Red CodeK and na7mur. All rights reserved.
 // Proprietary: no copying, redistribution, derivative works or AI training without written permission. See LICENSE.
 //! What runs are being watched, what looks wrong, and what the API says.
+use crate::jobs::Jobs;
 use crate::procs::{Sample, Watcher};
 use monitor_core::history::{read_text, History};
 use monitor_core::incidents::{append, Incidents};
@@ -201,6 +202,7 @@ pub struct Monitor {
     saved: BTreeMap<PathBuf, (f64, Value)>,
     profiles: Vec<Profile>,
     pub config: Config,
+    pub jobs: Jobs,
     tidied: f64,
 }
 
@@ -260,6 +262,7 @@ impl Monitor {
         let _ = std::fs::create_dir_all(&paths.data);
         let history = History::load(&paths.data.join("history.json"), true);
         let config = load_config(&paths.data);
+        let jobs = Jobs::load(&paths.data);
         Monitor {
             incidents: Incidents::load(&paths.data),
             paths,
@@ -278,6 +281,7 @@ impl Monitor {
             saved: BTreeMap::new(),
             profiles: vec![],
             config,
+            jobs,
             tidied: 0.0,
         }
     }
@@ -806,6 +810,7 @@ impl Monitor {
             "processes": self.sample.tree.iter().take(6).map(|p| p.json()).collect::<Vec<_>>(), "pc": self.pc(),
             "alerts": self.alert_list(), "incidents": &mine[mine.len().saturating_sub(5)..],
             "last_incident": self.incidents.list.last().map(|i| i["id"].clone()),
+            "jobs": self.jobs.view(now()),
         }))
     }
 
@@ -944,7 +949,7 @@ impl Monitor {
         clean(
             json!({"run": data, "history": history, "incidents": incidents, "other_incidents": others,
                      "alerts": status["alerts"], "unlogged": status["unlogged"], "processes": status["processes"],
-                     "pc": status["pc"], "github": self.github.shown,
+                     "pc": status["pc"], "github": self.github.shown, "jobs": self.jobs.view(now()),
                      "github_repo": !self.config.github_repo.is_empty()}),
         )
     }

@@ -6,7 +6,7 @@ import type { Register } from 'claude-code'
 import type { SpineView } from '../types'
 
 const PANE = 'spine'
-const view = atom({ plugin: 'spine-indicator', key: 'view' } as const, null, { shape: 'view-2' })
+const view = atom({ plugin: 'spine-indicator', key: 'view' } as const, null, { shape: 'view-3' })
 const span = (s: number) => (s < 90 ? `${Math.round(s)}s` : `${Math.floor(s / 60)}m ${String(Math.round(s % 60)).padStart(2, '0')}s`)
 const clock = (epoch: number) => {
   const d = new Date(epoch * 1000)
@@ -23,13 +23,40 @@ export const register: Register = on => {
   let app = ''
   let data = ''
   let note = ''
-  let isOpen = false
+  // Claude's own to-do list in this session, for the overall progress bar: [id, name, p | i | c].
+  let todos: [string, string, string][] = []
+  const code = (status: string) => (status === 'completed' ? 'c' : status === 'in_progress' ? 'i' : 'p')
 
-  on('tool.call', ($, e, next) => {
+  on('tool.call', async ($, e, next) => {
     if ((e.tool === 'Bash' || e.tool === 'PowerShell') && build.test(e.command)) isWatched = /check\.py["']?\s+(run|affected)\b/.test(e.command)
     if (String(e.tool).endsWith('__watch_log')) isWatched = true
-    return next(e)
+    const ran = await next(e)
+    const call = e as unknown as Record<string, any>
+    if (ran.deny !== undefined || call.agent_id) return ran
+    if (e.tool === 'TodoWrite') todos = (call.todos ?? []).map((t: any, i: number) => [String(i), t.content, code(t.status)])
+    else if (e.tool === 'TaskCreate') {
+      if (todos.length && todos.every(t => t[2] === 'c')) todos = []
+      const id = String((ran as any).result?.task?.id ?? todos.length + 1)
+      todos = [...todos.filter(t => t[0] !== id), [id, call.subject, 'p']]
+    } else if (e.tool === 'TaskUpdate') {
+      todos =
+        call.status === 'deleted'
+          ? todos.filter(t => t[0] !== String(call.taskId))
+          : todos.map(t => (t[0] === String(call.taskId) ? [t[0], call.subject ?? t[1], call.status ? code(call.status) : t[2]] : t))
+    } else return ran
+    if (!port) return ran
+    const body = JSON.stringify({
+      s: await $.session.id(),
+      t: (await $.session.cwd()).split(/[\\/]/).filter(Boolean).at(-1) ?? '',
+      steps: todos.slice(-40).map(([, name, state]) => [name.slice(0, 60), state]),
+    })
+    await $.http
+      .fetch(`http://127.0.0.1:${port}/job?d=${encodeURIComponent(body)}`, { method: 'POST', headers: { 'X-Monitor': '1' } })
+      .catch(() => null)
+    return ran
   })
+  let isOpen = false
+
 
   on('session.start', async ($, e, next) => {
     const result = await next(e)
@@ -65,6 +92,7 @@ export const register: Register = on => {
       } catch {
         fixes = []
       }
+      const job = status.jobs?.[0]
       let tone: SpineView['tone'] = 'inactive'
       let title = 'Idle'
       let detail = 'No run yet'
@@ -77,7 +105,14 @@ export const register: Register = on => {
         title = run.state === 'passed' ? 'Passed' : run.state === 'stopped' ? 'Failed' : 'Ended'
         detail = `${run.state === 'stopped' ? `at ${run.step} · ` : ''}${span(run.elapsed)} · ${clock(run.started)}`
       }
+      // Claude's job is the headline unless a build is running right now.
+      if (job && job.done < job.total && run?.state !== 'running') {
+        tone = 'suggestion'
+        title = `Claude ${job.done}/${job.total}`
+        detail = `${job.current ?? 'next step'}${job.left ? ` · ${span(job.left)} left` : ''}`
+      }
       const fresh: SpineView = {
+        job: job ? { percent: job.percent, text: `${job.done} of ${job.total}${job.left ? ` · ${span(job.left)} left` : ''}`, current: job.current ?? '' } : null,
         port,
         tone,
         title,
@@ -163,6 +198,14 @@ export const register: Register = on => {
           {now.percent !== null && <Progress label="" value={now.percent} max={100} valueText={`${now.percent}%`} color={now.tone} />}
           {now.error !== '' && <Text color="error">{now.error}</Text>}
         </Box>
+
+        {now.job !== null && (
+          <Box flexDirection="column" borderStyle="round" borderColor="suggestion" paddingX={2} paddingY={1}>
+            <Text weight="semibold">Overall: {now.job.text}</Text>
+            <Progress label="" value={now.job.percent} max={100} valueText={`${now.job.percent}%`} color="suggestion" />
+            {now.job.current !== '' && <Text dimColor>{now.job.current}</Text>}
+          </Box>
+        )}
 
         {now.steps.length > 0 && (
           <Box flexDirection="column">

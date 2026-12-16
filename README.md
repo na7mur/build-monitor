@@ -5,7 +5,7 @@ instantly, and find slow spots without reading logs.
 
 **[Download the latest release](../../releases/latest)** · Windows · no administrator rights · updates itself
 
-![The window during a build, with made-up data](docs/running.png)
+![Spine's window](docs/window.png)
 
 A small Windows program that watches your builds and tests and shows, live: the step it is on, roughly how long is left,
 the first error with the lines around it, and what is slow or stuck. It runs on your PC, on `127.0.0.1` only. No
@@ -15,21 +15,29 @@ It also gives AI coding tools such as Claude a cheap way to know what happened, 
 
 ## Get it
 
-1. Download `Spine-Setup.exe` from the [latest release](../../releases/latest) and run it. It installs for your user only, with no
-   administrator rights.
-2. Pick what you want: start when you sign in, a desktop shortcut, and **Connect Claude Code** (the MCP server, a skill
-   and a status line with a panel above the prompt).
+1. Download `Spine-Setup.exe` from the [latest release](../../releases/latest) and run it. It installs for your user only,
+   with no administrator rights, and closes a running copy by itself.
+2. Pick what you want on one screen: start when you sign in, a desktop shortcut, and **Connect Claude** (the MCP server,
+   a skill and a status line with a panel above the chat box). Then press Install.
 
+Spine opens in its own small window (about 15 MB of memory): tabs for the current step, errors, details and slow spots,
+arrows to look at past runs, and buttons to open the log, copy a summary, free memory or stop it. "Web" opens the same
+information as a page in your browser.
 
-Uninstall it from Windows **Installed apps**. It removes everything it added and asks before deleting your run history.
-`spine-windows.zip` is the same program without an installer. It is not code-signed, so Windows SmartScreen may ask you
-to confirm.
+Uninstall it from Windows **Installed apps**. It removes everything it added and keeps your run history unless you say
+otherwise. `spine-windows.zip` is the program without an installer. It is not code-signed, so Windows SmartScreen may ask
+you to confirm.
 
 | Command | Does |
 | --- | --- |
 | `spine.exe` | start it and open the window |
 | `spine.exe --background` | start it with no window |
 | `spine.exe --stop` | stop it |
+
+## Overall progress
+
+When Claude Code works from a to-do list, Spine shows one bar for the whole job: steps done, what it is on now, and the
+time left judged from earlier steps. It needs **Connect Claude**, and no AI calls of its own.
 
 ## Updates
 

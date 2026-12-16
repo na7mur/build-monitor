@@ -1,0 +1,667 @@
+// Spine. Copyright (c) 2026 Red CodeK and na7mur. All rights reserved.
+// Proprietary: no copying, redistribution, derivative works or AI training without written permission. See LICENSE.
+
+//! Spine's own window: a small native view of the running monitor, so no browser is needed.
+
+use monitor_core::gdi::{self, Canvas, HANDLE};
+use monitor_core::text::span;
+use serde_json::Value;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::time::Duration;
+
+const W: i32 = 440;
+const H: i32 = 620;
+const TABS: [&str; 4] = ["Main", "Errors", "Details", "Slow"];
+const BUTTONS: [(&str, f32, f32); 4] = [
+    ("Open log", 24.0, 92.0),
+    ("Copy", 124.0, 80.0),
+    ("Free RAM", 212.0, 100.0),
+    ("Stop Spine", 320.0, 96.0),
+];
+/// How many rows of a text page fit.
+const ROWS: usize = 23;
+
+struct State {
+    data: PathBuf,
+    scale: f32,
+    view: Value,
+    online: bool,
+    said: String,
+    tab: usize,
+    scroll: usize,
+    /// A past run being looked at; empty follows the newest.
+    chosen: String,
+    /// Free RAM says what it would do before it does it.
+    asked_ram: bool,
+}
+
+static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+fn with_state<T>(f: impl FnOnce(&mut State) -> T) -> Option<T> {
+    STATE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_mut()
+        .map(f)
+}
+
+fn port(data: &std::path::Path) -> u16 {
+    std::fs::read_to_string(data.join("port"))
+        .ok()
+        .and_then(|p| p.trim().parse().ok())
+        .unwrap_or(8765)
+}
+
+/// One request to the monitor on this PC; the body of the answer.
+fn ask(port: u16, method: &str, path: &str) -> Option<String> {
+    let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let mut s = TcpStream::connect_timeout(&address, Duration::from_millis(400)).ok()?;
+    s.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    write!(
+        s,
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Monitor: 1\r\n\r\n"
+    )
+    .ok()?;
+    let mut answer = String::new();
+    s.take(2_000_000).read_to_string(&mut answer).ok()?;
+    answer
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body.to_string())
+}
+
+fn view_of(port: u16, chosen: &str) -> Option<Value> {
+    let path = format!("/view?run={}", chosen.replace(' ', "%20"));
+    ask(port, "GET", &path).and_then(|b| serde_json::from_str(&b).ok())
+}
+
+fn poll(data: PathBuf) {
+    loop {
+        let chosen = with_state(|s| s.chosen.clone()).unwrap_or_default();
+        let view = view_of(port(&data), &chosen);
+        with_state(|s| {
+            s.online = view.is_some();
+            // The user may have moved on while this was being fetched.
+            if let Some(v) = view.filter(|_| s.chosen == chosen) {
+                s.view = v;
+            }
+        });
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+fn short(words: &str, n: usize) -> String {
+    if words.chars().count() <= n {
+        words.to_string()
+    } else {
+        format!("{}\u{2026}", words.chars().take(n - 1).collect::<String>())
+    }
+}
+
+/// A text page being put together: (text, colour, heading).
+#[derive(Default)]
+struct Page(Vec<(String, u32, bool)>);
+
+impl Page {
+    fn head(&mut self, words: &str) {
+        self.0.push((words.to_string(), gdi::TEXT, true));
+    }
+
+    /// Long lines wrap rather than vanish.
+    fn line(&mut self, words: &str, colour: u32) {
+        let chars: Vec<char> = words.trim_end().chars().collect();
+        for part in chars.chunks(62).take(4) {
+            self.0.push((part.iter().collect(), colour, false));
+        }
+    }
+
+    fn lines(&mut self, list: &Value, colour: u32) {
+        for words in list
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            self.line(words, colour);
+        }
+    }
+}
+
+fn any(list: &Value) -> bool {
+    list.as_array().is_some_and(|a| !a.is_empty())
+}
+
+fn rows(s: &State) -> Vec<(String, u32, bool)> {
+    let run = &s.view["run"];
+    let mut page = Page::default();
+    match s.tab {
+        1 => {
+            if any(&run["failed_tests"]) {
+                page.head("Failed tests");
+                page.lines(&run["failed_tests"], gdi::RED);
+            }
+            if any(&run["errors"]["context"]) {
+                page.head("First error, with the lines around it");
+                page.lines(&run["errors"]["context"], gdi::DIM);
+                page.head("All error lines");
+                page.lines(&run["errors"]["all"], gdi::DIM);
+            } else {
+                page.head("No errors in this run");
+            }
+        }
+        2 => {
+            page.head("Summaries");
+            page.lines(&run["details"]["summaries"], gdi::DIM);
+            page.head(&format!(
+                "Warning lines: {}",
+                run["details"]["warnings"].as_u64().unwrap_or(0)
+            ));
+            page.lines(&run["details"]["warning_lines"], gdi::AMBER);
+            page.head("Skipped");
+            page.lines(&run["details"]["skipped"], gdi::DIM);
+            if let (Some(cpu), Some(memory)) = (
+                s.view["pc"]["cpu"].as_u64(),
+                s.view["pc"]["memory"].as_u64(),
+            ) {
+                page.head(&format!("This PC: processor {cpu}%, memory {memory}%"));
+            }
+            if let Some(log) = run["log"].as_str() {
+                page.head("Log");
+                page.line(log, gdi::DIM);
+            }
+        }
+        _ => {
+            page.head("Slower than usual");
+            if any(&run["slow"]["over"]) {
+                page.lines(&run["slow"]["over"], gdi::AMBER);
+            } else {
+                page.line("Nothing was slower than usual.", gdi::GREEN);
+            }
+            page.head("Longest steps");
+            for x in run["slow"]["longest"].as_array().into_iter().flatten() {
+                let took = span(x["seconds"].as_f64().unwrap_or(0.0));
+                page.line(
+                    &format!("{took}  {}", x["name"].as_str().unwrap_or("")),
+                    gdi::DIM,
+                );
+            }
+            if let Some(tests) = run["slow"]["tests"].as_array() {
+                page.head("Slowest tests");
+                for x in tests {
+                    let name = x["name"]
+                        .as_str()
+                        .unwrap_or("")
+                        .rsplit("::")
+                        .next()
+                        .unwrap_or("");
+                    page.line(
+                        &format!("{}s  {name}", x["seconds"].as_f64().unwrap_or(0.0)),
+                        gdi::DIM,
+                    );
+                }
+            }
+        }
+    }
+    page.0
+}
+
+/// Title, history arrows, tabs and the bottom buttons: the same on every page.
+fn frame(c: &Canvas, s: &State) {
+    let w = W as f32;
+    c.fill(0.0, 0.0, w, H as f32, 0.0, gdi::BG);
+    c.text((24.0, 28.0), "Spine", 24.0, gdi::TEXT, true, true);
+    c.text((90.0, 31.0), "by nazmur", 13.0, gdi::DIM, false, true);
+    c.text_right((w - 104.0, 30.0), "Web \u{2197}", 13.0, gdi::DIM);
+    c.text((w - 70.0, 28.0), "\u{2039}", 26.0, gdi::TEXT, false, false);
+    let newer = if s.chosen.is_empty() {
+        gdi::LINE
+    } else {
+        gdi::TEXT
+    };
+    c.text((w - 34.0, 28.0), "\u{203a}", 26.0, newer, false, false);
+    for (i, name) in TABS.iter().enumerate() {
+        let x = 24.0 + i as f32 * 99.0;
+        let on = i == s.tab;
+        c.fill(
+            x,
+            50.0,
+            95.0,
+            28.0,
+            9.0,
+            if on { gdi::BLUE } else { gdi::CARD },
+        );
+        c.text(
+            (x + 47.5, 64.0),
+            name,
+            13.0,
+            if on { 0x00FF_FFFF } else { gdi::DIM },
+            on,
+            false,
+        );
+    }
+    for (label, x, width) in BUTTONS {
+        c.fill(x, 566.0, width, 34.0, 10.0, gdi::CARD);
+        c.outline(x, 566.0, width, 34.0, 10.0, gdi::LINE);
+        c.text(
+            (x + width / 2.0, 583.0),
+            label,
+            14.0,
+            gdi::TEXT,
+            false,
+            false,
+        );
+    }
+    if !s.said.is_empty() {
+        c.text((w / 2.0, 550.0), &s.said, 12.0, gdi::AMBER, false, false);
+    } else if !s.chosen.is_empty() {
+        let note = "An earlier run. \u{203a} goes back to the newest.";
+        c.text((w / 2.0, 550.0), note, 12.0, gdi::DIM, false, false);
+    }
+}
+
+/// A progress bar with its figure at the end.
+fn bar(c: &Canvas, y: f32, percent: f32, colour: u32) {
+    let width = W as f32 - 130.0;
+    c.fill(42.0, y, width, 10.0, 5.0, gdi::TRACK);
+    if percent > 0.0 {
+        c.fill(
+            42.0,
+            y,
+            (width * percent / 100.0).max(10.0),
+            10.0,
+            5.0,
+            colour,
+        );
+    }
+    c.text_right(
+        (W as f32 - 42.0, y + 5.0),
+        &format!("{}%", percent.round()),
+        13.0,
+        gdi::TEXT,
+    );
+}
+
+/// Claude's own job, from its to-do list.
+fn job_card(c: &Canvas, job: &Value) {
+    let w = W as f32;
+    let (done, total) = (
+        job["done"].as_u64().unwrap_or(0),
+        job["total"].as_u64().unwrap_or(0),
+    );
+    c.fill(24.0, 90.0, w - 48.0, 96.0, 14.0, gdi::CARD);
+    let title = format!("Claude \u{b7} {}", job["title"].as_str().unwrap_or(""));
+    c.text(
+        (42.0, 110.0),
+        &short(&title, 30),
+        14.0,
+        gdi::TEXT,
+        true,
+        true,
+    );
+    let left = job["left"]
+        .as_f64()
+        .map(|l| format!(" \u{b7} about {} left", span(l)))
+        .unwrap_or_default();
+    c.text_right(
+        (w - 42.0, 110.0),
+        &format!("{done} of {total}{left}"),
+        13.0,
+        gdi::DIM,
+    );
+    let percent = job["percent"].as_f64().unwrap_or(0.0) as f32;
+    bar(
+        c,
+        132.0,
+        percent,
+        if done == total { gdi::GREEN } else { gdi::BLUE },
+    );
+    let now = job["current"]
+        .as_str()
+        .unwrap_or(if done == total { "All done" } else { "" });
+    c.text((42.0, 166.0), &short(now, 54), 13.0, gdi::DIM, false, true);
+}
+
+fn main_page(c: &Canvas, s: &State) {
+    let w = W as f32;
+    let job = &s.view["jobs"][0];
+    let shows_job = job.is_object() && s.chosen.is_empty();
+    if shows_job {
+        job_card(c, job);
+    }
+    let top = if shows_job { 196.0 } else { 90.0 };
+    let run = &s.view["run"];
+    let state = run["state"].as_str().unwrap_or("");
+    let (tone, title) = match state {
+        _ if !s.online => (gdi::DIM, "Not running"),
+        "running" => (gdi::BLUE, "Building"),
+        "passed" => (gdi::GREEN, "Passed"),
+        "stopped" => (gdi::RED, "Failed"),
+        "ended" => (gdi::AMBER, "Ended"),
+        _ => (gdi::DIM, "Idle"),
+    };
+    c.fill(24.0, top, w - 48.0, 128.0, 14.0, gdi::CARD);
+    c.outline(24.0, top, w - 48.0, 128.0, 14.0, tone);
+    c.fill(42.0, top + 24.0, 12.0, 12.0, 6.0, tone);
+    c.text((64.0, top + 30.0), title, 26.0, gdi::TEXT, true, true);
+    let steps = run["steps"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let detail = if !s.online {
+        "Start Spine from the Start menu.".to_string()
+    } else if state == "running" {
+        let step = run["step"].as_str().unwrap_or("");
+        format!(
+            "{step} \u{b7} {} left",
+            span(run["left"].as_f64().unwrap_or(0.0))
+        )
+    } else if state.is_empty() {
+        "This window updates when a build or test starts.".to_string()
+    } else {
+        let project = run["project"]
+            .as_str()
+            .map(|p| format!("{p} \u{b7} "))
+            .unwrap_or_default();
+        format!(
+            "{project}took {}",
+            span(run["elapsed"].as_f64().unwrap_or(0.0))
+        )
+    };
+    c.text(
+        (42.0, top + 64.0),
+        &short(&detail, 52),
+        14.0,
+        gdi::DIM,
+        false,
+        true,
+    );
+    let percent = match state {
+        "running" => run["percent"].as_f64().unwrap_or(0.0),
+        "passed" => 100.0,
+        "" => 0.0,
+        _ => {
+            100.0 * steps.iter().filter(|x| x["state"] == "done").count() as f64
+                / steps.len().max(1) as f64
+        }
+    } as f32;
+    bar(c, top + 92.0, percent, tone);
+
+    let mut y = top + 156.0;
+    // Instant steps are noise once they are done; the newest rows win.
+    let shown: Vec<&Value> = steps
+        .iter()
+        .filter(|x| x["state"] != "done" || x["seconds"].as_f64().unwrap_or(0.0) >= 1.0)
+        .collect();
+    let room = if shows_job { 6 } else { 10 };
+    for item in shown.iter().skip(shown.len().saturating_sub(room)) {
+        let kind = item["state"].as_str().unwrap_or("");
+        let colour = match kind {
+            "done" => gdi::GREEN,
+            "now" => gdi::BLUE,
+            "failed" => gdi::RED,
+            _ => gdi::LINE,
+        };
+        if kind == "done" {
+            c.tick_mark(26.0, y, colour);
+        } else {
+            c.fill(28.0, y - 4.0, 8.0, 8.0, 4.0, colour);
+        }
+        let ink = if kind == "todo" { gdi::DIM } else { gdi::TEXT };
+        c.text(
+            (48.0, y),
+            &short(item["name"].as_str().unwrap_or(""), 34),
+            14.0,
+            ink,
+            false,
+            true,
+        );
+        if let Some(seconds) = item["seconds"].as_f64() {
+            c.text_right((w - 24.0, y), &span(seconds), 13.0, gdi::DIM);
+        }
+        y += 24.0;
+    }
+    if state == "stopped" {
+        y += 8.0;
+        let why = run["diagnosis"]["why"].as_str().unwrap_or("");
+        if y < 530.0 {
+            c.text((24.0, y), &short(why, 58), 14.0, gdi::RED, true, true);
+        }
+    } else if let Some(alert) = s.view["alerts"][0]["text"].as_str() {
+        if y < 525.0 {
+            c.text(
+                (24.0, y + 8.0),
+                &short(alert, 58),
+                13.0,
+                gdi::AMBER,
+                false,
+                true,
+            );
+        }
+    }
+}
+
+fn draw(c: &Canvas, s: &State) {
+    frame(c, s);
+    if s.tab == 0 {
+        return main_page(c, s);
+    }
+    for (i, (line, colour, heading)) in rows(s).iter().skip(s.scroll).take(ROWS).enumerate() {
+        let size = if *heading { 13.0 } else { 12.0 };
+        c.text(
+            (24.0, 96.0 + i as f32 * 19.0),
+            line,
+            size,
+            *colour,
+            *heading,
+            true,
+        );
+    }
+}
+
+/// Moves to the run before or after the one shown.
+fn step_history(s: &mut State, older: bool) {
+    let ids: Vec<&str> = s.view["history"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|h| h["id"].as_str())
+        .collect();
+    let at = ids.iter().position(|i| *i == s.chosen).unwrap_or(0);
+    let next = if older {
+        (at + 1).min(ids.len().saturating_sub(1))
+    } else {
+        at.saturating_sub(1)
+    };
+    let chosen = if next == 0 {
+        String::new()
+    } else {
+        ids.get(next).map_or(String::new(), |i| (*i).to_string())
+    };
+    s.chosen = chosen;
+    s.scroll = 0;
+    if let Some(v) = view_of(port(&s.data), &s.chosen) {
+        s.view = v;
+    }
+}
+
+fn copy(words: &str) -> bool {
+    let Ok(mut clip) = Command::new("clip.exe")
+        .stdin(Stdio::piped())
+        .creation_flags(0x0800_0000)
+        .spawn()
+    else {
+        return false;
+    };
+    // UTF-16 with its mark, so nothing is garbled.
+    let bytes: Vec<u8> = std::iter::once(0xFEFF)
+        .chain(words.encode_utf16())
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let written = clip
+        .stdin
+        .take()
+        .is_some_and(|mut pipe| pipe.write_all(&bytes).is_ok());
+    written && clip.wait().is_ok_and(|status| status.success())
+}
+
+fn browser(port: u16) {
+    let _ = Command::new("explorer.exe")
+        .arg(format!("http://127.0.0.1:{port}"))
+        .spawn();
+}
+
+fn press(s: &mut State, x: f32, y: f32) {
+    let port = port(&s.data);
+    let confirmed = s.asked_ram;
+    s.asked_ram = false;
+    s.said.clear();
+    let w = W as f32;
+    if y < 46.0 {
+        if x > w - 52.0 {
+            step_history(s, false);
+        } else if x > w - 90.0 {
+            step_history(s, true);
+        } else if x > w - 160.0 {
+            browser(port);
+            s.said = "Opened the full page in your browser".into();
+        }
+    } else if (50.0..78.0).contains(&y) {
+        s.tab = (((x - 24.0) / 99.0).max(0.0) as usize).min(TABS.len() - 1);
+        s.scroll = 0;
+    } else if (566.0..600.0).contains(&y) {
+        match BUTTONS
+            .iter()
+            .find(|b| x >= b.1 && x <= b.1 + b.2)
+            .map(|b| b.0)
+        {
+            Some("Open log") => {
+                let id = s.view["run"]["id"]
+                    .as_str()
+                    .unwrap_or("")
+                    .replace(' ', "%20");
+                let opened = ask(port, "POST", &format!("/open/log?run={id}"))
+                    .is_some_and(|b| b.contains("true"));
+                s.said = if opened {
+                    "Opened in Notepad"
+                } else {
+                    "That log is gone"
+                }
+                .into();
+            }
+            Some("Copy") => {
+                let words = s.view["run"]["summary"].as_str().unwrap_or("");
+                let done = !words.is_empty() && copy(words);
+                s.said = if done {
+                    "Copied a summary, ready to paste"
+                } else {
+                    "Nothing to copy yet"
+                }
+                .into();
+            }
+            Some("Free RAM") => free_ram(s, port, confirmed),
+            Some("Stop Spine") => {
+                let _ = ask(port, "POST", "/quit");
+                s.said = "Spine stopped".into();
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The first press says what would be freed; the second does it.  Nothing is ever closed.
+fn free_ram(s: &mut State, port: u16, confirmed: bool) {
+    let method = if confirmed { "POST" } else { "GET" };
+    let answer: Value = ask(port, method, "/ram")
+        .and_then(|b| serde_json::from_str(&b).ok())
+        .unwrap_or_default();
+    s.said = if confirmed {
+        format!(
+            "{} MB more is free; nothing was closed",
+            answer["freed_mb"].as_u64().unwrap_or(0)
+        )
+    } else {
+        s.asked_ram = true;
+        let programs = answer["programs"].as_array().map_or(0, Vec::len);
+        let mb = answer["mb"].as_u64().unwrap_or(0);
+        format!("{programs} idle programs hold {mb} MB. Press again to free it.")
+    };
+}
+
+unsafe extern "system" fn handle(window: HANDLE, message: u32, wp: usize, lp: isize) -> isize {
+    let redraw = || {
+        // SAFETY: our own live window.
+        unsafe { gdi::InvalidateRect(window, std::ptr::null(), 0) };
+    };
+    match message {
+        0x000F => {
+            with_state(|s| gdi::paint(window, W, H, s.scale, |c| draw(c, s)));
+        }
+        0x0014 => return 1,
+        0x0113 => {
+            // Twice a second is plenty; the faster timer is for the installer's animation.
+            // SAFETY: our own live window.
+            unsafe { gdi::SetTimer(window, 1, 500, std::ptr::null()) };
+            redraw();
+        }
+        0x0201 => {
+            with_state(|s| {
+                let (x, y) = (
+                    (lp & 0xFFFF) as i16 as f32 / s.scale,
+                    ((lp >> 16) & 0xFFFF) as i16 as f32 / s.scale,
+                );
+                press(s, x, y);
+            });
+            redraw();
+        }
+        // The wheel scrolls the text pages.
+        0x020A => {
+            let down = ((wp >> 16) as u16 as i16) < 0;
+            with_state(|s| {
+                let last = rows(s).len().saturating_sub(ROWS);
+                s.scroll = if down {
+                    (s.scroll + 3).min(last)
+                } else {
+                    s.scroll.saturating_sub(3)
+                };
+            });
+            redraw();
+        }
+        // SAFETY: ends this thread's message loop.
+        0x0002 => unsafe { gdi::PostQuitMessage(0) },
+        // SAFETY: the default handling of a message for our window.
+        _ => return unsafe { gdi::DefWindowProcW(window, message, wp, lp) },
+    }
+    0
+}
+
+/// Shows the window, or brings the open one forward.
+pub fn run(data: PathBuf) {
+    if gdi::focus("SpineWindow") {
+        return;
+    }
+    let scale = gdi::start();
+    *STATE.lock().unwrap_or_else(|p| p.into_inner()) = Some(State {
+        data: data.clone(),
+        scale,
+        view: Value::Null,
+        online: false,
+        said: String::new(),
+        tab: 0,
+        scroll: 0,
+        chosen: String::new(),
+        asked_ram: false,
+    });
+    std::thread::spawn(move || poll(data));
+    let shape = gdi::Shape {
+        class: "SpineWindow",
+        title: "Spine",
+        width: W,
+        height: H,
+        bare: false,
+    };
+    gdi::run(&shape, scale, handle);
+}

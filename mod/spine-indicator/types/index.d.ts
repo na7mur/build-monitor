@@ -10,6 +10,7 @@ export type SpineView = {
   error: string
   steps: SpineStep[]
   isOpen: boolean
+  job: { percent: number; text: string; current: string } | null
   fixes: string[]
   note: string
 }

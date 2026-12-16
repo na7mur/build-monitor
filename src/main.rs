@@ -6,9 +6,11 @@
 //! GET /status  /runs  /errors/latest  /slow  /view  /events (SSE)  /health  /  (the page)
 #![windows_subsystem = "windows"]
 
+mod jobs;
 mod procs;
 mod ram;
 mod service;
+mod window;
 
 use monitor_core::text::{self, clean, now};
 use monitor_core::{re, win};
@@ -24,7 +26,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const PAGE: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/ui.html"));
-const EDGE: &str = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe";
 static OPEN: AtomicUsize = AtomicUsize::new(0);
 
 /// What answers on a port, if it is another copy of this program.
@@ -60,17 +61,10 @@ fn data_folder() -> PathBuf {
     PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Spine")
 }
 
-fn open_window(port: u16) {
-    if !win::focus_window() {
-        let url = format!("http://127.0.0.1:{port}");
-        if Command::new(EDGE)
-            .arg(format!("--app={url}"))
-            .arg("--window-size=900,1000")
-            .spawn()
-            .is_err()
-        {
-            let _ = Command::new("explorer.exe").arg(url).spawn();
-        }
+/// Spine's own window, in a process of its own so that closing it frees what it used.
+fn open_window() {
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = Command::new(exe).arg("--window").spawn();
     }
 }
 
@@ -191,8 +185,13 @@ fn serve(mut stream: TcpStream, shared: &Shared, port: u16, started: f64) -> std
             std::process::exit(0);
         }
         ("POST", "/open") => {
-            open_window(port);
+            open_window();
             json!({"ok": true})
+        }
+        ("POST", "/job") => {
+            let ok = shared.lock().jobs.report(&value, now());
+            shared.push();
+            json!({"ok": ok})
         }
         ("POST", "/open/log") => json!({"ok": shared.lock().open_file("log", &value)}),
         ("POST", "/open/slow") => json!({"ok": shared.lock().open_file("slow", &value)}),
@@ -268,6 +267,10 @@ fn main() {
         println!("{}", env!("CARGO_PKG_VERSION"));
         return;
     }
+    if wanted("--window") {
+        window::run(data_folder());
+        return;
+    }
     win::lower_priority();
     let data = data_folder();
     let fixed: Option<u16> = std::env::var("SPINE_PORT")
@@ -294,9 +297,9 @@ fn main() {
         }
         return;
     }
-    if let Some(port) = running {
+    if running.is_some() {
         if !wanted("--background") {
-            open_window(port);
+            open_window();
         }
         return;
     }
@@ -331,7 +334,7 @@ fn main() {
         std::thread::spawn(move || service::github_loop(follower));
     }
     if !wanted("--background") {
-        open_window(port);
+        open_window();
     }
     let updates = Arc::clone(&shared);
     if !demo {

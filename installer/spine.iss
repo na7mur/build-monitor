@@ -1,6 +1,6 @@
 ; Spine. Copyright (c) 2026 Red CodeK, part of Spine. All rights reserved.
 ; Proprietary: no copying, redistribution, derivative works or AI training without written permission. See LICENSE.
-#define Version "0.4.1"
+#define Version "0.5.0"
 #define Brand "Red CodeK"
 
 [Setup]
@@ -22,10 +22,10 @@ WizardImageFile=..\assets\wizard.bmp
 WizardSmallImageFile=..\assets\small.bmp
 SetupIconFile=..\assets\spine.ico
 UninstallDisplayIcon={app}\spine.exe
-UninstallDisplayName=Spine by {#Brand}
+UninstallDisplayName=Spine by nazmur
 LicenseFile=..\LICENSE
 OutputDir=..\out
-OutputBaseFilename=Spine-Setup
+OutputBaseFilename=Spine-Core
 Compression=lzma2/max
 SolidCompression=yes
 ArchitecturesAllowed=x64compatible
@@ -45,6 +45,7 @@ Name: claude; Description: "Connect Claude Code (MCP server, skill and status li
 
 [Files]
 Source: "..\target\release\spine.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\out\spine-remove.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\check.py"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\mcp_server.py"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\export_chat.py"; DestDir: "{app}"; Flags: ignoreversion
@@ -71,6 +72,7 @@ Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -Fil
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\__pycache__"
+Type: files; Name: "{app}\spine.exe.old"
 Type: files; Name: "{app}\connected.txt"
 
 [Code]
@@ -102,14 +104,28 @@ begin
   Sleep(800);
   StringChangeEx(Exe, '''', '''''', True);
   Script := '$p = Get-Process spine -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq ''' + Exe + ''' }; if ($p) { $p | Stop-Process -Force; $p | Wait-Process -Timeout 5 }';
-  Exec('powershell.exe', '-NoProfile -Command "' + Script + '"', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  Exec(ExpandConstant('{sysnative}\WindowsPowerShell\v1.0\powershell.exe'), '-NoProfile -Command "' + Script + '"', '', SW_HIDE, ewWaitUntilTerminated, Code);
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Exe: String;
 begin
   WasRunning := FileExists(ExpandConstant('{app}\spine.exe')) and IsRunning;
   StopSpine;
+  // Whatever still holds it, a running program can be renamed: the install never stops on it.
+  Exe := ExpandConstant('{app}\spine.exe');
+  DeleteFile(Exe + '.old');
+  if FileExists(Exe) and not DeleteFile(Exe) then
+    RenameFile(Exe, Exe + '.old');
   Result := '';
+end;
+
+// Windows "Installed apps" opens Spine's own uninstall window.
+procedure OwnUninstaller;
+begin
+  RegWriteStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{7C1D9B52-6E0E-4C55-9C0B-5B1E0F6A2D31}_is1',
+    'UninstallString', '"' + ExpandConstant('{app}\spine-remove.exe') + '"');
 end;
 
 // Put it back the way it was: running in the background.
@@ -117,6 +133,8 @@ procedure CurStepChanged(Step: TSetupStep);
 var
   Code: Integer;
 begin
+  if Step = ssPostInstall then
+    OwnUninstaller;
   if (Step = ssPostInstall) and (WasRunning or WizardSilent) then
     Exec(ExpandConstant('{app}\spine.exe'), '--background', '', SW_HIDE, ewNoWait, Code);
 end;

@@ -1,0 +1,354 @@
+// Spine. Copyright (c) 2026 Red CodeK and na7mur. All rights reserved.
+// Proprietary: no copying, redistribution, derivative works or AI training without written permission. See LICENSE.
+//! Spine: a tiny local service (127.0.0.1 only) that watches builds and tests.
+//!
+//! `spine` opens the window; `--background` runs without one; `--stop` ends it.
+//! GET /status  /runs  /errors/latest  /slow  /view  /events (SSE)  /health  /  (the page)
+#![windows_subsystem = "windows"]
+
+mod procs;
+mod ram;
+mod service;
+
+use monitor_core::text::{self, clean, now};
+use monitor_core::{re, win};
+use serde_json::json;
+use service::{Monitor, Paths, Shared};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+const PAGE: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/ui.html"));
+const EDGE: &str = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe";
+static OPEN: AtomicUsize = AtomicUsize::new(0);
+
+/// What answers on a port, if it is another copy of this program.
+fn ours(port: u16) -> bool {
+    let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut s) = TcpStream::connect_timeout(&address, Duration::from_millis(500)) else {
+        return false;
+    };
+    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+    if write!(s, "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").is_err() {
+        return false;
+    }
+    let mut answer = String::new();
+    let _ = s.take(2000).read_to_string(&mut answer);
+    answer.contains(r#""app":"spine""#)
+}
+
+/// "port" in config.json, else 8765.
+fn configured_port(data: &std::path::Path) -> u16 {
+    monitor_core::history::read_text(&data.join("config.json"))
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v["port"].as_u64())
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|p| *p > 0)
+        .unwrap_or(8765)
+}
+
+/// Where history, logs and settings live: SPINE_DATA, else %LOCALAPPDATA%\Spine.
+fn data_folder() -> PathBuf {
+    if let Some(dir) = std::env::var_os("SPINE_DATA") {
+        return PathBuf::from(dir);
+    }
+    PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Spine")
+}
+
+fn open_window(port: u16) {
+    if !win::focus_window() {
+        let url = format!("http://127.0.0.1:{port}");
+        if Command::new(EDGE)
+            .arg(format!("--app={url}"))
+            .arg("--window-size=900,1000")
+            .spawn()
+            .is_err()
+        {
+            let _ = Command::new("explorer.exe").arg(url).spawn();
+        }
+    }
+}
+
+fn decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = bytes
+            .get(i + 1..i + 3)
+            .and_then(|h| std::str::from_utf8(h).ok())
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        match (bytes[i], hex) {
+            (b'%', Some(b)) => {
+                out.push(b);
+                i += 3;
+            }
+            (b, _) => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn reply(stream: &mut TcpStream, code: &str, kind: &str, body: &[u8]) -> std::io::Result<()> {
+    let head = format!(
+        "HTTP/1.1 {code}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(body)
+}
+
+fn events(stream: &mut TcpStream, shared: &Shared) -> std::io::Result<()> {
+    stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n")?;
+    let mut seen = u64::MAX;
+    loop {
+        let version = shared.wait(seen);
+        let text = if version != seen {
+            let status = shared.lock().status();
+            format!("data: {status}\n\n")
+        } else {
+            ": alive\n\n".to_string()
+        };
+        seen = version;
+        stream.write_all(text.as_bytes())?;
+        stream.flush()?;
+    }
+}
+
+fn serve(mut stream: TcpStream, shared: &Shared, port: u16, started: f64) -> std::io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(20)))?;
+    let mut reader = BufReader::new(stream.try_clone()?.take(16_384));
+    let mut request = String::new();
+    reader.read_line(&mut request)?;
+    let (mut host, mut marked) = (String::new(), false);
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 || line.trim().is_empty() {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            match name.to_ascii_lowercase().as_str() {
+                "host" => host = value.trim().to_string(),
+                "x-monitor" => marked = !value.trim().is_empty(),
+                _ => {}
+            }
+        }
+    }
+    let mut words = request.split_whitespace();
+    let (method, target) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+    // Only this PC, by this name: stops another website from reading the API through DNS tricks.
+    let ours = host == format!("127.0.0.1:{port}") || host == format!("localhost:{port}");
+    if !ours || (method == "POST" && !marked) {
+        return reply(&mut stream, "403 Forbidden", "text/plain", b"no");
+    }
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let value = decode(query.split_once('=').map_or("", |q| q.1));
+    let body = match (method, path) {
+        ("GET", "/") => {
+            return reply(
+                &mut stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                PAGE.as_bytes(),
+            )
+        }
+        ("GET", "/events") => return events(&mut stream, shared),
+        ("GET", "/status") => shared.lock().status(),
+        ("GET", "/runs") => shared.lock().runs_list(),
+        ("GET", "/errors/latest") => shared.lock().latest_error(),
+        ("GET", "/slow") => shared.lock().slow(),
+        ("GET", "/view") => shared.lock().view(&value),
+        ("GET", "/health") => {
+            json!({"ok": true, "app": "spine", "version": env!("CARGO_PKG_VERSION"), "uptime": text::round(now() - started)})
+        }
+        ("GET", "/ram") => {
+            let keep = shared.lock().config.keep_running.clone();
+            clean(ram::plan(&keep))
+        }
+        ("GET", "/help") => json!({
+            "GET /status": "state, step, percent, seconds left, alerts, this run's problems",
+            "GET /errors/latest": "last failure: reason, next step, key lines, log path",
+            "GET /runs": "recent runs", "GET /slow": "what is slow now and usual step times",
+            "GET /view?run=ID": "everything the window shows", "GET /events": "live stream of /status",
+            "GET /health": "is it up", "GET /ram": "what Free RAM would ask (changes nothing)",
+            "wrap any command": "python check.py run --in FOLDER -- COMMAND",
+        }),
+        ("POST", "/ram") => {
+            let keep = shared.lock().config.keep_running.clone();
+            ram::free(&keep)
+        }
+        ("POST", "/quit") => {
+            reply(&mut stream, "200 OK", "application/json", b"{\"ok\":true}")?;
+            std::process::exit(0);
+        }
+        ("POST", "/open") => {
+            open_window(port);
+            json!({"ok": true})
+        }
+        ("POST", "/open/log") => json!({"ok": shared.lock().open_file("log", &value)}),
+        ("POST", "/open/slow") => json!({"ok": shared.lock().open_file("slow", &value)}),
+        ("POST", "/github") if re!(r"^\d*$").is_match(&value) => {
+            shared.lock().follow(&value);
+            shared.push();
+            json!({"ok": true})
+        }
+        ("POST", _) => json!({"ok": false}),
+        _ => return reply(&mut stream, "404 Not Found", "text/plain", b"not found"),
+    };
+    reply(
+        &mut stream,
+        "200 OK",
+        "application/json",
+        body.to_string().as_bytes(),
+    )
+}
+
+/// Once a minute after starting and then daily, lets update.ps1 look for a newer version.  Only an installed copy
+/// does this (the installer's uninstaller sits beside it), and never while a build is being watched.
+fn update_loop(shared: &Shared) {
+    let Some(folder) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(PathBuf::from))
+    else {
+        return;
+    };
+    let script = folder.join("update.ps1");
+    if !folder.join("unins000.exe").exists() || !script.exists() {
+        return;
+    }
+    let mut wait = 60;
+    loop {
+        std::thread::sleep(Duration::from_secs(wait));
+        if shared.lock().busy() {
+            wait = 600;
+            continue;
+        }
+        let _ = Command::new("powershell")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(&script)
+            .args(["-Current", env!("CARGO_PKG_VERSION")])
+            .creation_flags(0x0800_0000)
+            .status();
+        wait = 24 * 3600;
+    }
+}
+
+/// Reads a made-up failing log and checks the answer: a quick "is this build of the monitor sane".
+fn self_test() -> bool {
+    let history = monitor_core::history::History::default();
+    let mut run = monitor_core::run::Run::new(std::path::Path::new("self-test.log"), Some(now()));
+    for line in [
+        "[check] run: demo",
+        "src/a.ts(1,1): error TS2322: wrong type",
+        "[check] exit 1",
+    ] {
+        run.feed(&history, line, false, now());
+    }
+    run.state == monitor_core::run::State::Stopped
+        && run.failed_step() == "demo"
+        && run.diagnose().0.contains("TS2322")
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let wanted = |flag: &str| args.iter().any(|a| a == flag);
+    if wanted("--self-test") {
+        std::process::exit(if self_test() { 0 } else { 1 });
+    }
+    if wanted("--version") {
+        println!("{}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    win::lower_priority();
+    let data = data_folder();
+    let fixed: Option<u16> = std::env::var("SPINE_PORT")
+        .ok()
+        .and_then(|p| p.parse().ok());
+    let first = fixed.unwrap_or_else(|| configured_port(&data));
+    // The "port" file says where the running copy is, for check.py, mcp_server.py and the next start.
+    let saved = std::fs::read_to_string(data.join("port"))
+        .ok()
+        .and_then(|p| p.trim().parse::<u16>().ok());
+    let running = match fixed {
+        Some(port) => ours(port).then_some(port),
+        None => saved.into_iter().chain([first]).find(|&p| ours(p)),
+    };
+    if wanted("--stop") {
+        if let Some(port) = running {
+            if let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) {
+                let _ = write!(
+                    s,
+                    "POST /quit HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Monitor: 1\r\n\r\n"
+                );
+                let _ = s.read(&mut [0; 64]);
+            }
+        }
+        return;
+    }
+    if let Some(port) = running {
+        if !wanted("--background") {
+            open_window(port);
+        }
+        return;
+    }
+    // Something else may hold the port: take the next free one, unless the user chose it.
+    let last = if fixed.is_some() {
+        first
+    } else {
+        first.saturating_add(10)
+    };
+    let found =
+        (first..=last).find_map(|p| TcpListener::bind(("127.0.0.1", p)).ok().map(|l| (l, p)));
+    let Some((listener, port)) = found else {
+        std::process::exit(1)
+    };
+    let _ = std::fs::create_dir_all(&data);
+    let _ = std::fs::write(data.join("port"), port.to_string());
+    let log = data.join("service.log");
+    let _ = std::fs::create_dir_all(&data);
+    // Never die silently, and never put a crash box on the screen.
+    std::panic::set_hook(Box::new(move |info| {
+        if std::fs::metadata(&log).is_ok_and(|m| m.len() > 200_000) {
+            let _ = std::fs::remove_file(&log);
+        }
+        monitor_core::incidents::append(&log, &format!("{} {info}\n", text::stamp_minute(now())));
+    }));
+    let demo = std::env::var("SPINE_DEMO").is_ok_and(|v| !v.is_empty());
+    let shared = Shared::new(Monitor::new(Paths { data }, !wanted("--quiet"), demo));
+    let worker = Arc::clone(&shared);
+    std::thread::spawn(move || service::run_loop(worker));
+    if !demo {
+        let follower = Arc::clone(&shared);
+        std::thread::spawn(move || service::github_loop(follower));
+    }
+    if !wanted("--background") {
+        open_window(port);
+    }
+    let updates = Arc::clone(&shared);
+    if !demo {
+        std::thread::spawn(move || update_loop(&updates));
+    }
+    let started = now();
+    for stream in listener.incoming().flatten() {
+        if OPEN.load(Ordering::SeqCst) >= 32 {
+            continue;
+        }
+        OPEN.fetch_add(1, Ordering::SeqCst);
+        let shared = Arc::clone(&shared);
+        std::thread::spawn(move || {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                serve(stream, &shared, port, started)
+            }));
+            OPEN.fetch_sub(1, Ordering::SeqCst);
+        });
+    }
+}

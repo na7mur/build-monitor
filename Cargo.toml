@@ -1,0 +1,27 @@
+# Spine. Copyright (c) 2026 Red CodeK and na7mur. All rights reserved.
+# Proprietary: no copying, redistribution, derivative works or AI training without written permission. See LICENSE.
+[package]
+name = "spine"
+version = "0.4.0"
+edition = "2021"
+description = "Live view of builds and tests, local only"
+license-file = "LICENSE"
+publish = false
+
+[lib]
+name = "monitor_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "spine"
+path = "src/main.rs"
+
+[dependencies]
+regex = "1"
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

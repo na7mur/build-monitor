@@ -1,0 +1,1185 @@
+// Spine. Copyright (c) 2026 Red CodeK and na7mur. All rights reserved.
+// Proprietary: no copying, redistribution, derivative works or AI training without written permission. See LICENSE.
+//! What runs are being watched, what looks wrong, and what the API says.
+use crate::procs::{Sample, Watcher};
+use monitor_core::history::{read_text, History};
+use monitor_core::incidents::{append, Incidents};
+use monitor_core::run::{Problem, Run, State as RunState};
+use monitor_core::text::{self, clean, clean_names, median, now, span, stamp_iso, stamp_minute};
+use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Duration;
+
+const NO_WINDOW: u32 = 0x0800_0000;
+const BELOW_NORMAL: u32 = 0x0000_4000;
+const MARKERS: [&str; 8] = [
+    "[time] ",
+    "=== ",
+    "test session starts",
+    "   Compiling ",
+    "[check] run: ",
+    "npm ERR!",
+    "error TS",
+    "BUILD FAILED",
+];
+
+#[derive(Clone)]
+pub struct Paths {
+    pub data: PathBuf,
+}
+
+/// The files in a folder with a given ending.
+fn files(folder: &Path, ending: &str) -> Vec<PathBuf> {
+    std::fs::read_dir(folder)
+        .map(|d| {
+            d.filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| p.to_string_lossy().ends_with(ending))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn folders(folder: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(folder)
+        .map(|d| {
+            d.filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn modified(path: &Path) -> Option<f64> {
+    text::epoch_of(std::fs::metadata(path).ok()?.modified())
+}
+
+/// config.json beside the data: every setting is optional.
+#[derive(Default, Clone)]
+pub struct Config {
+    /// "owner/name": follow that repository's GitHub Actions runs (needs the gh tool, signed in).
+    pub github_repo: String,
+    /// Program names Free RAM must leave alone.
+    pub keep_running: Vec<String>,
+}
+
+fn load_config(data: &Path) -> Config {
+    let v: Value = read_text(&data.join("config.json"))
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    let repo = v["github_repo"].as_str().unwrap_or("").to_string();
+    Config {
+        github_repo: if repo.split('/').count() == 2 && !repo.starts_with('-') {
+            repo
+        } else {
+            String::new()
+        },
+        keep_running: v["keep_running"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|x| x.as_str().map(str::to_lowercase))
+            .collect(),
+    }
+}
+
+/// One project the monitor knows: profiles.json beside the data.
+#[derive(Default, Clone)]
+struct Profile {
+    name: String,
+    /// A piece of the log path or build folder that means it is this project.
+    folder: String,
+    /// Extra folders whose *.log files are watched.
+    logs: Vec<PathBuf>,
+    errors: Vec<regex::Regex>,
+    /// Its build steps in order, and a junit file its tests write.
+    steps: Vec<String>,
+    junit: Option<PathBuf>,
+}
+
+fn load_profiles(data: &Path) -> Vec<Profile> {
+    let list: Value = read_text(&data.join("profiles.json"))
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    let texts = |v: &Value| -> Vec<String> {
+        v.as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    list.as_array()
+        .into_iter()
+        .flatten()
+        .map(|p| Profile {
+            name: p["name"].as_str().unwrap_or("").to_string(),
+            folder: p["folder"].as_str().unwrap_or("").to_lowercase(),
+            logs: texts(&p["logs"]).into_iter().map(PathBuf::from).collect(),
+            // A pattern that does not compile is skipped, not fatal.
+            errors: texts(&p["errors"])
+                .iter()
+                .filter_map(|e| regex::Regex::new(e).ok())
+                .collect(),
+            steps: texts(&p["steps"]),
+            junit: p["junit"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from),
+        })
+        .collect()
+}
+
+/// Keeps the monitor's own files from growing for ever.
+fn tidy(data: &Path) {
+    for name in [
+        "incidents.jsonl",
+        "incidents.md",
+        "slow-log.md",
+        "check-runs.log",
+        "service.log",
+    ] {
+        let path = data.join(name);
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() > 1_000_000) {
+            if let Ok(bytes) = std::fs::read(&path) {
+                let half = bytes.len() / 2;
+                let start = bytes[half..]
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .map_or(half, |i| half + i + 1);
+                let _ = std::fs::write(&path, &bytes[start..]);
+            }
+        }
+    }
+    for (folder, ending, keep) in [
+        ("runs", ".log", 40),
+        ("runs", ".err", 40),
+        ("errors", ".txt", 40),
+    ] {
+        let mut list = files(&data.join(folder), ending);
+        list.sort_by(|a, b| {
+            modified(a)
+                .unwrap_or(0.0)
+                .total_cmp(&modified(b).unwrap_or(0.0))
+        });
+        for old in list.iter().take(list.len().saturating_sub(keep)) {
+            let _ = std::fs::remove_file(old);
+        }
+    }
+}
+
+#[derive(Default)]
+struct Github {
+    /// The run typed into the box, or the one being followed by itself.
+    typed: Option<String>,
+    shown: Option<Value>,
+    reported: Vec<String>,
+}
+
+pub struct Monitor {
+    pub paths: Paths,
+    history: History,
+    runs: BTreeMap<String, Run>,
+    incidents: Incidents,
+    alerts: Vec<(String, Value)>,
+    notify: bool,
+    pub demo: bool,
+    sample: Sample,
+    quiet_since: f64,
+    busy_since: Option<f64>,
+    first_look: bool,
+    searched: f64,
+    scratch: Vec<PathBuf>,
+    github: Github,
+    saved: BTreeMap<PathBuf, (f64, Value)>,
+    profiles: Vec<Profile>,
+    pub config: Config,
+    tidied: f64,
+}
+
+pub struct Shared {
+    monitor: Mutex<Monitor>,
+    version: Mutex<u64>,
+    changed: Condvar,
+}
+
+impl Shared {
+    pub fn new(monitor: Monitor) -> Arc<Shared> {
+        Arc::new(Shared {
+            monitor: Mutex::new(monitor),
+            version: Mutex::new(0),
+            changed: Condvar::new(),
+        })
+    }
+
+    /// A panic in one request must not take the monitor down with it.
+    pub fn lock(&self) -> MutexGuard<'_, Monitor> {
+        self.monitor.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub fn push(&self) {
+        *self.version.lock().unwrap_or_else(|p| p.into_inner()) += 1;
+        self.changed.notify_all();
+    }
+
+    /// Waits up to 15 s for something newer than `seen`.
+    pub fn wait(&self, seen: u64) -> u64 {
+        let guard = self.version.lock().unwrap_or_else(|p| p.into_inner());
+        if *guard != seen {
+            return *guard;
+        }
+        let (guard, _) = self
+            .changed
+            .wait_timeout(guard, Duration::from_secs(15))
+            .unwrap_or_else(|p| p.into_inner());
+        *guard
+    }
+}
+
+pub fn toast(title: &str, body: &str) {
+    let script = "Add-Type -AssemblyName System.Windows.Forms,System.Drawing;\
+        $n=New-Object Windows.Forms.NotifyIcon;$n.Icon=[Drawing.SystemIcons]::Warning;$n.Visible=$true;\
+        $n.ShowBalloonTip(15000,$env:BM_TITLE,$env:BM_TEXT,'Warning');Start-Sleep 12;$n.Dispose()";
+    let _ = Command::new("powershell")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", script])
+        .env("BM_TITLE", text::cut(&clean_names(title), 60))
+        .env("BM_TEXT", text::cut(&clean_names(body), 240))
+        .creation_flags(NO_WINDOW | BELOW_NORMAL)
+        .spawn();
+}
+
+impl Monitor {
+    pub fn new(paths: Paths, notify: bool, demo: bool) -> Monitor {
+        let _ = std::fs::create_dir_all(&paths.data);
+        let history = History::load(&paths.data.join("history.json"), true);
+        let config = load_config(&paths.data);
+        Monitor {
+            incidents: Incidents::load(&paths.data),
+            paths,
+            history,
+            runs: BTreeMap::new(),
+            alerts: vec![],
+            notify,
+            demo,
+            sample: Sample::default(),
+            quiet_since: now(),
+            busy_since: None,
+            first_look: true,
+            searched: 0.0,
+            scratch: vec![],
+            github: Github::default(),
+            saved: BTreeMap::new(),
+            profiles: vec![],
+            config,
+            tidied: 0.0,
+        }
+    }
+
+    fn add_incident(&mut self, run_id: &str, log: &str, p: &Problem, quiet: bool) {
+        if let Some((title, body)) = self.incidents.add(run_id, log, p) {
+            if self.notify && !quiet {
+                toast(&title, &body);
+            }
+        }
+    }
+
+    // ---- finding and reading runs -------------------------------------------
+    fn candidates(&mut self) -> Vec<PathBuf> {
+        if self.demo {
+            return files(&self.paths.data.join("runs"), ".log");
+        }
+        let mut found = vec![];
+        if let Some(content) = read_text(&self.paths.data.join("watch.txt")) {
+            found.extend(
+                content
+                    .lines()
+                    .map(|l| l.trim().trim_start_matches('\u{feff}'))
+                    .filter(|l| !l.is_empty())
+                    .map(PathBuf::from),
+            );
+        }
+        for profile in &self.profiles {
+            for folder in &profile.logs {
+                found.extend(
+                    files(folder, ".log")
+                        .into_iter()
+                        .filter(|p| modified(p).is_some_and(|m| now() - m < 172_800.0)),
+                );
+            }
+        }
+        found.extend(files(&self.paths.data.join("runs"), ".log"));
+        // Claude sessions often log a build into their own scratch folder.
+        if now() - self.searched >= 30.0 {
+            self.searched = now();
+            let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
+            let claude = Path::new(&local).join("Temp").join("claude");
+            self.scratch = folders(&claude)
+                .iter()
+                .flat_map(|a| folders(a))
+                .flat_map(|b| files(&b.join("scratchpad"), ".log"))
+                .collect();
+        }
+        for path in &self.scratch {
+            if self.runs.contains_key(path.to_string_lossy().as_ref()) {
+                found.push(path.clone());
+                continue;
+            }
+            let window = if self.first_look { 172_800.0 } else { 300.0 };
+            if modified(path).is_none_or(|m| now() - m >= window) {
+                continue;
+            }
+            let mut head = vec![];
+            if std::fs::File::open(path)
+                .and_then(|f| f.take(6000).read_to_end(&mut head))
+                .is_ok()
+                && MARKERS
+                    .iter()
+                    .any(|m| head.windows(m.len()).any(|w| w == m.as_bytes()))
+            {
+                found.push(path.clone());
+            }
+        }
+        found
+    }
+
+    fn discover(&mut self) {
+        let at = now();
+        self.profiles = load_profiles(&self.paths.data);
+        self.config = load_config(&self.paths.data);
+        if at - self.tidied > 3600.0 && !self.demo {
+            self.tidied = at;
+            tidy(&self.paths.data);
+        }
+        for path in self.candidates() {
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            let changed = [path.clone(), path.with_extension("err")]
+                .iter()
+                .filter_map(|p| modified(p))
+                .fold(0.0, f64::max);
+            let Some(mut created) = text::epoch_of(meta.created()) else {
+                continue;
+            };
+            let key = path.to_string_lossy().replace('/', "\\");
+            let old = self.runs.get(&key);
+            if old.is_some_and(|o| (o.created - created).abs() < 2.0 && meta.len() >= o.out.offset)
+            {
+                continue;
+            }
+            if at - changed > 48.0 * 3600.0 {
+                continue;
+            }
+            if old.is_some() {
+                created = at; // the file was started again
+            }
+            if self.demo {
+                created -= std::env::var("SPINE_BACKDATE")
+                    .ok()
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .unwrap_or(0.0);
+            }
+            let mut run = Run::new(&path, Some(created));
+            run.quiet = at - changed > 600.0;
+            let low = key.to_lowercase();
+            if let Some(p) = self
+                .profiles
+                .iter()
+                .find(|p| !p.folder.is_empty() && low.contains(&p.folder))
+            {
+                run.project = Some(p.name.clone());
+                run.extra = p.errors.clone();
+                run.plan = p.steps.clone();
+                run.junit_file = p.junit.clone();
+            }
+            self.runs.insert(key, run);
+        }
+        self.first_look = false;
+    }
+
+    fn read_logs(&mut self) -> bool {
+        let mut any = false;
+        let keys: Vec<String> = self.runs.keys().cloned().collect();
+        for key in keys {
+            let Some(run) = self.runs.get_mut(&key) else {
+                continue;
+            };
+            let was = run.state;
+            let first = run.backlog;
+            any |= run.read(&self.history, now());
+            let pending = std::mem::take(&mut run.pending);
+            let (id, quiet, state) = (run.id.clone(), first && run.quiet, run.state);
+            for p in &pending {
+                self.add_incident(&id, &key, p, quiet);
+                any = true;
+            }
+            if was == RunState::Running && state != RunState::Running {
+                self.finish(&key, !first);
+                self.keep(&key);
+                any = true;
+            }
+        }
+        any
+    }
+
+    fn finish(&mut self, key: &str, watched: bool) {
+        let Some(run) = self.runs.get(key) else {
+            return;
+        };
+        self.alerts.retain(|(k, _)| !k.starts_with(&run.id));
+        if !watched {
+            return;
+        }
+        let data = self.paths.data.clone();
+        let _ = std::fs::write(data.join("slow-report.md"), run.slow_report(&self.history));
+        let replay = run
+            .path
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with("replay-"));
+        if matches!(run.state, RunState::Passed | RunState::Stopped) && !replay {
+            run.record(&mut self.history);
+        }
+        let ended = run.ended.unwrap_or_else(now);
+        append(
+            &data.join("check-runs.log"),
+            &format!(
+                "{} {} {} in {}; {} tests run, {} failed\n",
+                stamp_minute(ended),
+                run.state.name().to_uppercase(),
+                run.kind,
+                span(ended - run.created),
+                run.done,
+                run.bad
+            ),
+        );
+        if run.state != RunState::Passed {
+            let folder = data.join("errors");
+            let _ = std::fs::create_dir_all(&folder);
+            let name: String = stamp_iso(ended)
+                .chars()
+                .filter(|c| *c != '-' && *c != ':')
+                .map(|c| if c == 'T' { '-' } else { c })
+                .collect();
+            let _ = std::fs::write(
+                folder.join(format!("{name}.txt")),
+                clean_names(&run.summary_text()),
+            );
+        }
+    }
+
+    /// Keep a finished run so it can be opened later, after its log is gone.
+    fn keep(&mut self, key: &str) {
+        let Some(run) = self.runs.get(key) else {
+            return;
+        };
+        if run.times.is_empty() && run.done == 0 {
+            return;
+        }
+        let folder = self.paths.data.join("saved-runs");
+        let _ = std::fs::create_dir_all(&folder);
+        let _ = std::fs::write(
+            folder.join(format!("{}.json", run.id)),
+            run.view(&self.history, now()).to_string(),
+        );
+        let mut saved = files(&folder, ".json");
+        saved.sort_by(|a, b| {
+            modified(a)
+                .unwrap_or(0.0)
+                .total_cmp(&modified(b).unwrap_or(0.0))
+        });
+        for old in saved.iter().take(saved.len().saturating_sub(40)) {
+            let _ = std::fs::remove_file(old);
+        }
+    }
+
+    // ---- abnormal behaviour -------------------------------------------------
+    /// Something is being built or tested right now.
+    pub fn busy(&self) -> bool {
+        self.active().is_some() || !self.sample.tree.is_empty()
+    }
+
+    fn active(&self) -> Option<String> {
+        self.runs
+            .iter()
+            .filter(|(_, r)| r.state == RunState::Running)
+            .max_by(|a, b| a.1.last_output.total_cmp(&b.1.last_output))
+            .map(|(k, _)| k.clone())
+    }
+
+    fn check(&mut self, sample: Sample) {
+        let at = now();
+        self.sample = sample.clone();
+        let tree = &sample.tree;
+        if tree.is_empty() || sample.tree_cores > 0.15 || sample.tree_io_kb > 64 {
+            self.quiet_since = at;
+        }
+        let keys: Vec<String> = if self.demo {
+            vec![]
+        } else {
+            self.runs.keys().cloned().collect()
+        };
+        for key in keys {
+            let Some(run) = self.runs.get_mut(&key) else {
+                continue;
+            };
+            let silent = at - run.last_output;
+            // Over: nothing is running, or the log has been quiet for half an hour.
+            let over = (tree.is_empty() && silent > 120.0) || silent > 1800.0;
+            if run.state != RunState::Running || !over {
+                continue;
+            }
+            let summary = run.summary[run.summary.len().saturating_sub(2)..].join(" ");
+            let mut report = None;
+            if !run.is_build && !summary.is_empty() {
+                run.state = if summary.contains("failed") {
+                    RunState::Stopped
+                } else {
+                    RunState::Passed
+                };
+            } else {
+                run.state = RunState::Ended;
+                if !run.quiet && silent < 900.0 {
+                    let mut lines = run.key_lines();
+                    if lines.is_empty() {
+                        lines = run.recent_lines();
+                    }
+                    lines.truncate(15);
+                    report = Some(Problem {
+                        category: "stopped".into(),
+                        severity: "error".into(),
+                        step: run.current_stage(),
+                        reason: "The run stopped without saying it finished (closed, killed or crashed).".into(),
+                        next: "Start it again; if it happens twice, paste this to Claude.".into(),
+                        lines,
+                        resolve: None,
+                    });
+                }
+            }
+            run.ended = Some(run.last_output);
+            let id = run.id.clone();
+            if let Some(p) = report {
+                self.add_incident(&id, &key, &p, false);
+            }
+            self.finish(&key, false);
+            self.keep(&key);
+        }
+        let Some(key) = self.active() else {
+            self.check_unlogged(&sample);
+            return;
+        };
+        self.alerts.retain(|(k, _)| !k.starts_with("unlogged"));
+        let Some(run) = self.runs.get_mut(&key) else {
+            return;
+        };
+        if !tree.is_empty() {
+            run.cpu.push(sample.cpu.max(0) as u32);
+            let extra = run.cpu.len().saturating_sub(2000);
+            run.cpu.drain(..extra);
+        }
+        let quiet = at - run.last_output;
+        let id = run.id.clone();
+        let o = run.outlook(&self.history, at);
+        let rebuilding = !run.crate_name.is_empty() && run.crates > 5.max(self.history.crates / 2);
+        if quiet > 180.0 && at - self.quiet_since > 180.0 && !tree.is_empty() {
+            self.alert(
+                &id,
+                "hung",
+                &format!(
+                    "Looks stuck: nothing written and no work for {}.",
+                    span(quiet)
+                ),
+                "likely hung (a window waiting for an answer, or a frozen test)",
+                "Wait two more minutes; if nothing moves, stop the run and start it again.",
+            );
+        } else {
+            let gone = format!("{id}hung");
+            self.alerts.retain(|(k, _)| *k != gone);
+        }
+        if let Some(usual) = o.usual.filter(|u| *u > 0.0) {
+            if o.in_stage > 1.5 * usual && o.in_stage - usual > 30.0 {
+                let other = if sample.other.is_empty() {
+                    "another program".into()
+                } else {
+                    sample.other.clone()
+                };
+                let (cause, fix) = if sample.cpu > 80
+                    && (sample.tree_cpu as f64) < sample.cpu as f64 / 2.0
+                {
+                    (
+                        format!(
+                            "busy PC: {other} is using {}% of the processor",
+                            sample.other_cpu
+                        ),
+                        format!("Close or pause {other} until the build is done."),
+                    )
+                } else if rebuilding {
+                    (
+                        "Rust is rebuilding from scratch (cache miss)".into(),
+                        "Normal after a toolchain or dependency change.".into(),
+                    )
+                } else if sample.tree_cores < 0.5 && sample.tree_io_kb > 500 {
+                    (
+                        "waiting on the disk (antivirus scanning can do this)".into(),
+                        "Let it finish; check for a scan running.".into(),
+                    )
+                } else {
+                    let fix = "If it happens every time, look at what changed in this step.";
+                    (
+                        "the step itself has more work or slower code; the PC is not busy".into(),
+                        fix.to_string(),
+                    )
+                };
+                let text = format!(
+                    "{} is taking {}, usually {}.",
+                    o.current,
+                    span(o.in_stage),
+                    span(usual)
+                );
+                self.alert(&id, &format!("slow {}", o.current), &text, &cause, &fix);
+            }
+        }
+        let big = tree.iter().max_by_key(|p| p.mb);
+        if let Some(big) =
+            big.filter(|b| b.mb > 6000 || (sample.memory > 93 && sample.tree_mb > 3000))
+        {
+            let text = format!(
+                "Memory is running out: {} uses {} MB (PC memory {}% full).",
+                big.what, big.mb, sample.memory
+            );
+            self.alert(
+                &id,
+                "ram",
+                &text,
+                "runaway memory use",
+                "Close other big programs; if it keeps growing, stop the run.",
+            );
+        }
+        if sample.cpu > 85 && sample.other_cpu > 35 {
+            let since = *self.busy_since.get_or_insert(at);
+            if at - since > 60.0 {
+                let text = format!(
+                    "Something else is using the PC: {} ({}% of the processor).",
+                    sample.other, sample.other_cpu
+                );
+                let fix = format!("Close or pause {} for a faster build.", sample.other);
+                self.alert(&id, "busy", &text, "busy PC", &fix);
+            }
+        } else {
+            self.busy_since = None;
+            let gone = format!("{id}busy");
+            self.alerts.retain(|(k, _)| *k != gone);
+        }
+    }
+
+    /// A build or test that is running but writes no log the monitor can see.
+    fn unlogged(&self) -> Option<Value> {
+        let tree = &self.sample.tree;
+        if tree.is_empty() || self.active().is_some() {
+            return None;
+        }
+        let named: Vec<_> = tree
+            .iter()
+            .filter(|p| !p.what.to_lowercase().ends_with(".exe"))
+            .collect();
+        let pool: Vec<_> = if named.is_empty() {
+            tree.iter().collect()
+        } else {
+            named
+        };
+        let top = pool.iter().max_by_key(|p| p.age)?;
+        let step = [
+            ("PyInstaller", "PyInstaller"),
+            ("Inno Setup", "Inno Setup"),
+            ("tests", "tests"),
+        ]
+        .iter()
+        .find(|(word, _)| top.what.contains(word))
+        .map_or("", |(_, s)| s);
+        let usual = if step.is_empty() {
+            None
+        } else {
+            median(&self.history.samples("build", step))
+        };
+        Some(json!({"what": top.what, "age": top.age, "step": step, "usual": usual}))
+    }
+
+    fn check_unlogged(&mut self, sample: &Sample) {
+        let Some(found) = self.unlogged() else {
+            self.alerts.retain(|(k, _)| !k.starts_with("unlogged"));
+            return;
+        };
+        let age = found["age"].as_f64().unwrap_or(0.0);
+        let what = found["what"].as_str().unwrap_or("").to_string();
+        let step = found["step"].as_str().unwrap_or("").to_string();
+        if let Some(usual) = found["usual"].as_f64().filter(|u| *u > 0.0) {
+            if age > 1.5 * usual && age - usual > 30.0 {
+                let cause = if sample.cpu > 80 && (sample.tree_cpu as f64) < sample.cpu as f64 / 2.0
+                {
+                    format!("busy PC: {} is using it", sample.other)
+                } else {
+                    "the step itself has more work or slower code; the PC is not busy".into()
+                };
+                let fix = "If it happens every time, look at what changed.";
+                let text = format!("{what} has run for {}, usually {}.", span(age), span(usual));
+                self.alert("unlogged", &format!("slow {step}"), &text, &cause, fix);
+            }
+        }
+        if now() - self.quiet_since > 180.0 {
+            let text = format!(
+                "{what} looks stuck: no work for {}.",
+                span(now() - self.quiet_since)
+            );
+            self.alert(
+                "unlogged",
+                "hung",
+                &text,
+                "likely hung",
+                "Stop it and start it again.",
+            );
+        } else {
+            self.alerts.retain(|(k, _)| k != "unloggedhung");
+        }
+    }
+
+    fn alert(&mut self, run: &str, key: &str, what: &str, cause: &str, fix: &str) {
+        let full = format!("{run}{key}");
+        let value = clean(
+            json!({"run": run, "kind": key.split_whitespace().next(), "text": what, "cause": cause, "fix": fix}),
+        );
+        match self.alerts.iter_mut().find(|(k, _)| *k == full) {
+            Some(entry) => entry.1 = value,
+            None => {
+                self.alerts.push((full, value));
+                let line = format!("{} {what} Cause: {cause}. Fix: {fix}", stamp_minute(now()));
+                append(
+                    &self.paths.data.join("slow-log.md"),
+                    &format!("- {}\n", clean_names(&line)),
+                );
+            }
+        }
+    }
+
+    // ---- what the API says --------------------------------------------------
+    fn shown(&self) -> Option<String> {
+        self.active().or_else(|| {
+            self.runs
+                .iter()
+                .max_by(|a, b| a.1.last_output.total_cmp(&b.1.last_output))
+                .map(|(k, _)| k.clone())
+        })
+    }
+
+    fn alert_list(&self) -> Vec<Value> {
+        self.alerts.iter().map(|(_, v)| v.clone()).collect()
+    }
+
+    fn pc(&self) -> Value {
+        if self.sample.sampled {
+            json!({"cpu": self.sample.cpu, "memory": self.sample.memory})
+        } else {
+            json!({"cpu": null, "memory": null})
+        }
+    }
+
+    pub fn status(&self) -> Value {
+        let run = self.shown().and_then(|k| self.runs.get(&k));
+        let mine: Vec<Value> = self
+            .incidents
+            .list
+            .iter()
+            .filter(|i| run.is_some_and(|r| i["run"] == r.id.as_str()))
+            .map(|i| {
+                let mut o = i.as_object().cloned().unwrap_or_default();
+                o.remove("lines");
+                Value::Object(o)
+            })
+            .collect();
+        clean(json!({
+            "run": run.map(|r| r.snapshot(&self.history, now())), "unlogged": self.unlogged(),
+            "processes": self.sample.tree.iter().take(6).map(|p| p.json()).collect::<Vec<_>>(), "pc": self.pc(),
+            "alerts": self.alert_list(), "incidents": &mine[mine.len().saturating_sub(5)..],
+            "last_incident": self.incidents.list.last().map(|i| i["id"].clone()),
+        }))
+    }
+
+    pub fn runs_list(&self) -> Value {
+        let mut all: Vec<(&String, &Run)> = self.runs.iter().collect();
+        all.sort_by(|a, b| b.1.created.total_cmp(&a.1.created));
+        clean(all.iter().take(15).map(|(key, r)| {
+            let step = if r.state == RunState::Stopped { r.failed_step() } else { r.current_stage() };
+            json!({"id": r.id, "state": r.state.name(), "kind": r.kind, "step": step, "started": stamp_iso(r.created),
+                   "elapsed": text::round(r.ended.unwrap_or_else(now) - r.created), "log": key})
+        }).collect::<Vec<_>>().into())
+    }
+
+    pub fn latest_error(&self) -> Value {
+        match self.incidents.latest_error() {
+            None => json!({"error": null}),
+            Some(item) => {
+                let state = self
+                    .runs
+                    .values()
+                    .find(|r| item["run"] == r.id.as_str())
+                    .map_or("old", |r| r.state.name());
+                json!({"error": item, "run_state": state})
+            }
+        }
+    }
+
+    pub fn slow(&self) -> Value {
+        let run = self.shown().and_then(|k| self.runs.get(&k));
+        let report = read_text(&self.paths.data.join("slow-report.md")).unwrap_or_default();
+        let mut stages: Vec<(&String, f64)> = self
+            .history
+            .stages
+            .iter()
+            .filter_map(|(k, v)| Some((k, median(v)?)))
+            .collect();
+        stages.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let usual: Map<String, Value> = stages
+            .iter()
+            .take(8)
+            .map(|(k, v)| (k.to_string(), json!(v)))
+            .collect();
+        clean(
+            json!({"now": self.alert_list(), "this_run": run.map(|r| r.slow_spots(&self.history)).unwrap_or_default(),
+                     "biggest_steps_usual_seconds": usual, "last_report": text::cut(&report, 2500)}),
+        )
+    }
+
+    fn history_list(&mut self) -> Vec<Value> {
+        let mut entries: BTreeMap<String, Value> = BTreeMap::new();
+        // Saved runs never change, so each file is read once.
+        let paths = files(&self.paths.data.join("saved-runs"), ".json");
+        self.saved.retain(|p, _| paths.contains(p));
+        for path in paths {
+            let at = modified(&path).unwrap_or(0.0);
+            if self.saved.get(&path).is_none_or(|(t, _)| *t != at) {
+                if let Some(v) =
+                    read_text(&path).and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                {
+                    let short: Map<String, Value> =
+                        ["id", "state", "kind", "started", "elapsed", "step"]
+                            .iter()
+                            .map(|k| (k.to_string(), v[*k].clone()))
+                            .collect();
+                    self.saved.insert(path.clone(), (at, Value::Object(short)));
+                }
+            }
+        }
+        for (_, v) in self.saved.values() {
+            entries.insert(v["id"].as_str().unwrap_or("").to_string(), v.clone());
+        }
+        for r in self.runs.values() {
+            if !r.times.is_empty()
+                || r.done > 0
+                || r.partial_done > 0
+                || r.state == RunState::Running
+            {
+                let v = r.snapshot(&self.history, now());
+                let short: Map<String, Value> =
+                    ["id", "state", "kind", "started", "elapsed", "step"]
+                        .iter()
+                        .map(|k| (k.to_string(), v[*k].clone()))
+                        .collect();
+                entries.insert(r.id.clone(), Value::Object(short));
+            }
+        }
+        let mut list: Vec<Value> = entries.into_values().collect();
+        list.sort_by(|a, b| {
+            b["started"]
+                .as_f64()
+                .unwrap_or(0.0)
+                .total_cmp(&a["started"].as_f64().unwrap_or(0.0))
+        });
+        list.truncate(40);
+        list
+    }
+
+    pub fn view(&mut self, run_id: &str) -> Value {
+        let key = if run_id.is_empty() {
+            self.shown()
+        } else {
+            self.runs
+                .iter()
+                .find(|(_, r)| r.id == run_id)
+                .map(|(k, _)| k.clone())
+        };
+        let mut data = key
+            .and_then(|k| self.runs.get(&k))
+            .map(|r| r.view(&self.history, now()));
+        let safe =
+            !run_id.is_empty() && !run_id.contains(['/', '\\', ':']) && !run_id.contains("..");
+        if data.is_none() && safe {
+            data = read_text(
+                &self
+                    .paths
+                    .data
+                    .join("saved-runs")
+                    .join(format!("{run_id}.json")),
+            )
+            .and_then(|t| serde_json::from_str(&t).ok());
+        }
+        let status = self.status();
+        let id = data.as_ref().map(|d| d["id"].clone());
+        let incidents: Vec<&Value> = self
+            .incidents
+            .list
+            .iter()
+            .filter(|i| Some(&i["run"]) == id.as_ref())
+            .collect();
+        let others = self.incidents.list.len() - incidents.len();
+        let incidents: Vec<Value> = incidents[incidents.len().saturating_sub(8)..]
+            .iter()
+            .map(|v| (*v).clone())
+            .collect();
+        let history = self.history_list();
+        clean(
+            json!({"run": data, "history": history, "incidents": incidents, "other_incidents": others,
+                     "alerts": status["alerts"], "unlogged": status["unlogged"], "processes": status["processes"],
+                     "pc": status["pc"], "github": self.github.shown,
+                     "github_repo": !self.config.github_repo.is_empty()}),
+        )
+    }
+
+    pub fn open_file(&mut self, what: &str, run_id: &str) -> bool {
+        let key = self
+            .runs
+            .iter()
+            .find(|(_, r)| r.id == run_id)
+            .map(|(k, _)| k.clone())
+            .or_else(|| self.shown());
+        let run = key.and_then(|k| self.runs.get(&k));
+        let path = if what == "slow" {
+            let path = self.paths.data.join("slow-report.md");
+            if let Some(r) = run {
+                let _ = std::fs::write(&path, r.slow_report(&self.history));
+            }
+            Some(path)
+        } else {
+            run.map(|r| r.path.clone())
+        };
+        match path.filter(|p| p.exists()) {
+            Some(p) => Command::new("notepad.exe").arg(p).spawn().is_ok(),
+            None => false,
+        }
+    }
+
+    pub fn follow(&mut self, number: &str) {
+        self.github.typed = (!number.is_empty()).then(|| number.to_string());
+        self.github.shown = self.github.typed.as_ref().map(|n| json!({"id": n}));
+    }
+}
+
+fn gh(args: &[&str]) -> Option<Value> {
+    let out = Command::new("gh")
+        .args(args)
+        .creation_flags(NO_WINDOW | BELOW_NORMAL)
+        .output()
+        .ok()?;
+    serde_json::from_slice(&out.stdout).ok()
+}
+
+/// Follows GitHub builds by itself: the one in progress, or the one typed into the box.
+pub fn github_loop(shared: Arc<Shared>) {
+    let mut next_list = 0.0;
+    let mut next_view = 0.0;
+    let mut running: Option<String> = None;
+    let mut typed_before: Option<String> = None;
+    loop {
+        std::thread::sleep(Duration::from_secs(2));
+        let repo = shared.lock().config.github_repo.clone();
+        if repo.is_empty() {
+            continue;
+        }
+        let typed = shared.lock().github.typed.clone();
+        if typed != typed_before {
+            typed_before = typed.clone();
+            next_view = 0.0;
+        }
+        if typed.is_none() && now() >= next_list {
+            next_list = now() + 120.0;
+            let list = gh(&[
+                "run",
+                "list",
+                "--repo",
+                &repo,
+                "--limit",
+                "8",
+                "--json",
+                "databaseId,status,conclusion,displayTitle,updatedAt,url",
+            ]);
+            let list = list
+                .as_ref()
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let id_of = |r: &Value| r["databaseId"].as_u64().map(|i| i.to_string());
+            let now_running = list
+                .iter()
+                .find(|r| r["status"] != "completed")
+                .and_then(id_of);
+            // A build that was running and has ended is viewed once more, to show how it went.
+            if now_running.is_some() || running.is_none() {
+                running = now_running;
+            }
+            report_failures(&shared, &repo, &list);
+        }
+        let Some(number) = typed.clone().or_else(|| running.clone()) else {
+            continue;
+        };
+        if now() < next_view {
+            continue;
+        }
+        next_view = now() + 60.0;
+        let found = gh(&[
+            "run",
+            "view",
+            &number,
+            "--repo",
+            &repo,
+            "--json",
+            "displayTitle,status,conclusion,jobs",
+        ]);
+        let done = found.as_ref().is_some_and(|f| f["status"] == "completed");
+        let shown = match found {
+            Some(Value::Object(mut o)) => {
+                o.insert("id".into(), json!(number));
+                Value::Object(o)
+            }
+            _ => json!({"id": number, "error": "Could not read the run (is gh signed in?)."}),
+        };
+        shared.lock().github.shown = Some(shown);
+        shared.push();
+        if done {
+            next_view = f64::MAX;
+            if typed.is_none() {
+                running = None;
+                next_view = 0.0;
+            }
+        }
+    }
+}
+
+/// A GitHub build that failed in the last three hours is a problem like any other.
+fn report_failures(shared: &Arc<Shared>, repo: &str, list: &[Value]) {
+    for r in list.iter().filter(|r| r["conclusion"] == "failure") {
+        let Some(id) = r["databaseId"].as_u64().map(|i| format!("gh-{i}")) else {
+            continue;
+        };
+        let recent = r["updatedAt"].as_str().is_some_and(|t| {
+            // GitHub gives UTC; compare against the UTC clock.
+            let cutoff = now() - 3.0 * 3600.0;
+            utc_text(cutoff).as_str() < t
+        });
+        let known = {
+            let m = shared.lock();
+            m.github.reported.contains(&id)
+                || m.incidents.list.iter().any(|i| i["run"] == id.as_str())
+        };
+        if !recent || known {
+            continue;
+        }
+        let number = id.trim_start_matches("gh-").to_string();
+        let jobs =
+            gh(&["run", "view", &number, "--repo", repo, "--json", "jobs"]).unwrap_or_default();
+        let step = jobs["jobs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|j| j["steps"].as_array().into_iter().flatten())
+            .find(|s| s["conclusion"] == "failure")
+            .and_then(|s| s["name"].as_str())
+            .unwrap_or("the build")
+            .to_string();
+        let title = r["displayTitle"].as_str().unwrap_or("");
+        let p = Problem {
+            category: "stopped".into(),
+            severity: "error".into(),
+            reason: format!("GitHub build failed: {title}"),
+            next: "Ask Claude to read the failed step's log.".into(),
+            step,
+            lines: vec![format!("gh run view {number} --repo {repo} --log-failed")],
+            resolve: None,
+        };
+        let mut m = shared.lock();
+        m.github.reported.push(id.clone());
+        let url = r["url"].as_str().unwrap_or("").to_string();
+        m.add_incident(&id, &url, &p, false);
+    }
+}
+
+fn utc_text(epoch: f64) -> String {
+    let days = (epoch / 86_400.0).floor() as i64;
+    let secs = (epoch - days as f64 * 86_400.0) as i64;
+    // Civil date from days since 1970 (Howard Hinnant's method).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(mo <= 2);
+    format!(
+        "{y:04}-{mo:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        secs / 3600,
+        secs % 3600 / 60,
+        secs % 60
+    )
+}
+
+/// The loop: find logs, read what is new, look at the processes.
+pub fn run_loop(shared: Arc<Shared>) {
+    let mut watcher = Watcher::new();
+    let (mut next_discover, mut next_sample, mut next_push) = (0.0, 0.0, 0.0);
+    loop {
+        let at = now();
+        // One bad file must never stop the monitor.
+        let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut changed = {
+                let mut m = shared.lock();
+                if at >= next_discover {
+                    m.discover();
+                    next_discover = at + 5.0;
+                }
+                m.read_logs()
+            };
+            if at >= next_sample {
+                let mut sample = watcher.sample();
+                let mut m = shared.lock();
+                if m.demo {
+                    sample.tree.clear();
+                    sample.tree_cores = 0.0;
+                    sample.tree_io_kb = 0;
+                }
+                let quick = !sample.tree.is_empty() || m.active().is_some();
+                m.check(sample);
+                next_sample = at + if quick { 3.0 } else { 10.0 };
+                changed = true;
+            }
+            changed
+        }));
+        let changed = step.unwrap_or_else(|_| {
+            std::thread::sleep(Duration::from_secs(3));
+            false
+        });
+        let busy = {
+            let m = shared.lock();
+            m.active().is_some() || !m.sample.tree.is_empty()
+        };
+        if changed || (busy && at >= next_push) {
+            next_push = at + 1.0;
+            shared.push();
+        }
+        std::thread::sleep(Duration::from_millis(if busy { 500 } else { 2000 }));
+    }
+}

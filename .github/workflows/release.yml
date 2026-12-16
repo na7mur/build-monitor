@@ -1,0 +1,43 @@
+# Spine. Copyright (c) 2026 Red CodeK, part of Spine. All rights reserved.
+# Proprietary: no copying, redistribution, derivative works or AI training without written permission. See LICENSE.
+# Run by hand: Actions > release > Run workflow. Builds the program and installer and attaches them to a release.
+name: release
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Version tag, e.g. v0.4.0
+        required: true
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test and build
+        shell: pwsh
+        run: |
+          $env:RUSTFLAGS = "--remap-path-prefix=$PWD=. --remap-path-prefix=$env:USERPROFILE=~ -C link-arg=/PDBALTPATH:%_PDB% -C target-feature=+crt-static"
+          cargo test --locked
+          if ($LASTEXITCODE) { exit 1 }
+          cargo build --release --locked
+          if ($LASTEXITCODE) { exit 1 }
+      - name: Make the installer and the zip
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          & $iscc /Q installer\spine.iss
+          if ($LASTEXITCODE) { exit 1 }
+          New-Item -ItemType Directory out\spine | Out-Null
+          Copy-Item target\release\spine.exe, check.py, mcp_server.py, export_chat.py, update.ps1, claude-connect.ps1, README.md, LICENSE, THIRD-PARTY.md out\spine
+          Copy-Item examples, skill, mod out\spine -Recurse
+          Compress-Archive out\spine out\spine-windows.zip
+      - name: Publish the release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          gh release create $env:TAG out\Spine-Setup.exe out\spine-windows.zip --target $env:GITHUB_SHA --title "Spine $env:TAG" --notes "Spine by Red CodeK: watch builds and tests live, catch the first error at once, and let your AI see the same. Run Spine-Setup.exe (no administrator rights); it keeps itself up to date after that. Not code-signed, so SmartScreen may ask you to confirm. Created by na7mur. All rights reserved: see LICENSE."

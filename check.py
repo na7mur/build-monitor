@@ -1,0 +1,318 @@
+# Spine. Copyright (c) 2026 Red CodeK and na7mur. All rights reserved.
+# Proprietary: no copying, redistribution, derivative works or AI training without written permission. See LICENSE.
+"""For Claude sessions (or you): ask the monitor, or wait for it, instead of reading logs.
+
+  python check.py                     where the run is, and its latest error
+  python check.py wait [minutes]      return the moment an error, a stall or the end of a run shows up (default 9)
+  python check.py run [--in DIR] [--name LABEL] -- COMMAND...
+                                      run a test or check so the monitor watches it, then print only what matters
+  python check.py affected [--in DIR]  run only what the changed files need (.spine.json rules, or pytest by name)
+  python check.py fixed "NOTE"         remember what fixed the last failure; shown when it comes back
+Exit code: 0 fine, 1 an error or a stopped run, 2 nothing new before the time ran out.
+"""
+from __future__ import annotations
+
+import fnmatch
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+DATA = Path(os.environ.get("SPINE_DATA") or Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Spine")
+
+
+def port() -> int:
+    """Where the running monitor is: it writes this when the usual port was taken."""
+    try:
+        return int(os.environ.get("SPINE_PORT") or (DATA / "port").read_text().strip())
+    except (OSError, ValueError):
+        return 8765
+
+
+def ask(path: str):
+    with urllib.request.urlopen(f"http://127.0.0.1:{port()}{path}", timeout=10) as reply:
+        return json.load(reply)
+
+
+def running() -> bool:
+    """True only for this program: another service on the port does not count."""
+    try:
+        return ask("/health").get("app") == "spine"
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def ensure_running():
+    if running():
+        return
+    places = [os.environ.get("SPINE_EXE"), HERE / "spine.exe", HERE / "target" / "release" / "spine.exe"]
+    exe = next((Path(p) for p in places if p and Path(p).exists()), None)
+    if not exe:
+        raise SystemExit("Put spine.exe beside check.py, or set SPINE_EXE, or start it yourself.")
+    subprocess.Popen([str(exe), "--background"], creationflags=0x00000008 | 0x08000000 if os.name == "nt" else 0,
+                     close_fds=True)
+    for _ in range(40):
+        time.sleep(0.5)
+        if running():
+            return
+    raise SystemExit("The build monitor did not start.")
+
+
+def short(view: dict) -> str:
+    """A few lines a model can act on."""
+    run = view.get("run")
+    out = []
+    if not run:
+        out.append("No run seen.")
+    else:
+        line = f"{run['state'].upper()} {run['kind']} step={run['step']} elapsed={run['elapsed']}s"
+        if run["state"] == "running":
+            line += f" {run.get('percent')}% left~{run.get('left')}s"
+        tests = run.get("tests") or {}
+        if tests.get("done"):
+            line += f" tests={tests['done']} failed={tests['failed']}"
+        out.append(line)
+        if run.get("diagnosis"):
+            d = run["diagnosis"]
+            out += [f"WHY: {d['why']}", f"NEXT: {d['next']}"] + d["lines"]
+        else:
+            for item in view.get("incidents", []):
+                if item["severity"] == "error":
+                    out += [f"ERROR in {item.get('step')}: {item['reason']}"] + item.get("lines", [])
+        out += [f"FAILING (from position): {t}" for t in run.get("guessed", [])]
+        out.append(f"log: {run['log']}")
+    out += [f"ALERT: {a['text']} ({a['cause']})" for a in view.get("alerts", [])]
+    if view.get("unlogged"):
+        out.append(f"Also running without a log: {view['unlogged']['what']} for {view['unlogged']['age']}s")
+    return "\n".join(out)
+
+
+def marks() -> tuple:
+    """Everything that should wake a waiting session, across all runs."""
+    error = ask("/errors/latest").get("error") or {}
+    stalls = {a["run"] + a["kind"] for a in ask("/view").get("alerts", []) if a["kind"] in ("hung", "slow", "ram")}
+    ended = {r["id"]: r["state"] for r in ask("/runs") if r["state"] != "running"}
+    return error.get("id"), stalls, ended
+
+
+def wait(minutes: float) -> int:
+    first = marks()
+    view = ask("/view")
+    if (view.get("run") or {}).get("state") == "running" and any(i["severity"] == "error" for i in view.get("incidents", [])):
+        print(short(view))                          # it already failed
+        return 1
+    end = time.time() + minutes * 60
+    while time.time() < end:
+        time.sleep(1)
+        error, stalls, ended = marks()
+        done = {k: v for k, v in ended.items() if k not in first[2]}
+        if error != first[0]:
+            found = ask("/errors/latest")["error"]
+            print("\n".join([f"ERROR in {found.get('step')}: {found['reason']}", f"NEXT: {found.get('next')}"]
+                            + found.get("lines", []) + [f"log: {found['log']}"]))
+            return 1
+        if stalls - first[1] or done:
+            print(short(ask("/view?run=" + next(iter(done), ""))))
+            return 1 if "stopped" in done.values() else 0
+    print("Nothing new.\n" + short(ask("/view")))
+    return 2
+
+
+def digest(lines: list[str], limit: int = 1500) -> list[str]:
+    """The lines around the first error: repeats removed (even if only numbers differ) and size capped."""
+    out, seen, size = [], set(), 0
+    for line in lines:
+        key = re.sub(r"\d+|0x[0-9a-fA-F]+", "#", line.strip())
+        if not key or key in seen:
+            continue
+        size += len(line[:200])
+        if size > limit:
+            break
+        seen.add(key)
+        out.append(line[:200])
+    return out
+
+
+def signature(reason: str) -> str:
+    """The same failure on another day or folder gives the same text: paths and numbers are dropped."""
+    text = re.sub(r"(?:[A-Za-z]:)?(?:[\w.-]*[\\/])+", "", reason.lower())
+    return re.sub(r"\s+", " ", re.sub(r"0x[0-9a-f]+|\d+", "#", text)).strip()[:200]
+
+
+def fixes() -> dict:
+    try:
+        found = json.loads((DATA / "fixes.json").read_text("utf-8"))
+        return found if isinstance(found, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_fixes(known: dict):
+    DATA.mkdir(parents=True, exist_ok=True)
+    (DATA / "fixes.json").write_text(json.dumps(dict(list(known.items())[-300:]), indent=1), "utf-8")
+
+
+def seen_failure(reason: str) -> str:
+    """Remembers the last failure, and returns the fix noted for it before, if any."""
+    known, key = fixes(), signature(reason)
+    entry = known.pop(key, {"reason": reason[:300], "times": 0})
+    entry["times"] += 1
+    known[key] = entry
+    save_fixes(known)
+    (DATA / "last-failure.txt").write_text(key, "utf-8")
+    return entry.get("fix", "")
+
+
+def remember_fix(note: str) -> bool:
+    """Ties a short note on what fixed it to the last failure."""
+    known = fixes()
+    try:
+        key = (DATA / "last-failure.txt").read_text("utf-8")
+    except OSError:
+        return False
+    if not note.strip() or key not in known:
+        return False
+    known[key]["fix"] = note.strip()[:500]
+    save_fixes(known)
+    return True
+
+
+def changed_files(folder: Path) -> list[str]:
+    def git(*args):
+        done = subprocess.run(["git", "-C", str(folder), *args], capture_output=True, text=True)
+        if done.returncode:
+            raise SystemExit("affected needs a git repository: " + done.stderr.strip()[:200])
+        return done.stdout.splitlines()
+    return sorted(set(git("diff", "--name-only", "--relative", "HEAD") + git("ls-files", "--others", "--exclude-standard")))
+
+
+def plan(folder: str) -> dict:
+    """Which commands cover what changed: rules from .spine.json, else pytest files named after the changed ones."""
+    root = Path(folder).resolve()
+    try:
+        config = json.loads((root / ".spine.json").read_text("utf-8-sig"))
+    except OSError:
+        config = {}
+    except ValueError:
+        raise SystemExit(".spine.json is not valid JSON.")
+    commands, uncovered, tests = [], [], []
+    for name in changed_files(root):
+        matched = [r["run"] for r in config.get("rules", []) if fnmatch.fnmatch(name, r["changed"])]
+        commands += matched
+        if matched:
+            continue
+        path = Path(name)
+        found = []
+        if path.suffix == ".py" and not config.get("rules"):
+            found = [path] if path.name.startswith("test_") else list(root.glob(f"**/test_{path.stem}.py"))[:5]
+            found = [str(f.relative_to(root) if f.is_absolute() else f).replace("\\", "/") for f in found if (root / f).exists()]
+        tests += found
+        if not found:
+            uncovered.append(name)
+    if tests:
+        commands.append("python -m pytest -q " + " ".join(f'"{t}"' for t in dict.fromkeys(tests)))
+    if uncovered and config.get("full"):
+        commands = [config["full"]]
+    return {"commands": list(dict.fromkeys(commands)), "not_covered": uncovered[:20]}
+
+
+def run_affected(folder: str) -> int:
+    todo = plan(folder)
+    if todo["not_covered"] and not todo["commands"]:
+        print("No rule covers: " + ", ".join(todo["not_covered"]) + "\nRun the full check, or add rules to .spine.json.")
+        return 2
+    if not todo["commands"]:
+        print("Nothing changed.")
+        return 0
+    if todo["not_covered"]:
+        print("Not covered by these runs: " + ", ".join(todo["not_covered"]))
+    for command in todo["commands"]:
+        print(f"affected: {command}", flush=True)
+        # The commands are the project owner's own, from .spine.json, so they run through the shell.
+        code = run_watched(folder, command, "affected")
+        if code:
+            return code
+    return 0
+
+
+def from_monitor(log_name: str) -> dict | None:
+    """What the running monitor made of the finished run."""
+    end = time.time() + 12
+    while time.time() < end:
+        try:
+            for run in ask("/runs"):
+                if run["log"].replace("\\", "/").endswith("/" + log_name) and run["state"] != "running":
+                    return ask(f"/view?run={run['id'].replace(' ', '%20')}")["run"]
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+        time.sleep(1)
+    return None
+
+
+def run_watched(folder: str, command: list[str] | str, name: str = "") -> int:
+    """The command's output goes to a log the monitor follows; the caller only gets the outcome."""
+    (DATA / "runs").mkdir(parents=True, exist_ok=True)
+    log = DATA / "runs" / f"check-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}.log"
+    # The name ties this run to earlier ones like it, so the window can say how long is left.
+    name = name or " ".join([Path(command[0]).stem] + [a for a in command[1:] if a != "-m"])
+    with open(log, "wb") as out, open(log.with_suffix(".err"), "wb") as err:
+        out.write(f"[check] run: {name[:60]}\n".encode())
+        out.flush()
+        # shutil.which finds npm.cmd and friends, which Windows will not start by their bare name.
+        shell = isinstance(command, str)            # a command line from the project's own rules
+        args = command if shell else [shutil.which(command[0]) or command[0], *command[1:]]
+        child = subprocess.Popen(args, shell=shell, cwd=folder, stdout=out, stderr=err,
+                                 env=dict(os.environ, PYTHONUNBUFFERED="1"))
+        print(f"watching: {log}", flush=True)
+        code = child.wait()
+    with open(log, "ab") as out:
+        out.write(f"\n[check] exit {code}\n".encode())
+    seen = from_monitor(log.name) or {}
+    failed = seen.get("tests", {}).get("failed", 0)
+    print(f"exit {code}" + (f", {failed} test(s) failed" if failed else ""))
+    for line in seen.get("details", {}).get("summaries", [])[-3:]:
+        print(line)
+    told = seen.get("diagnosis")
+    if code and told:
+        print("\n".join([f"WHY: {told['why']}", f"NEXT: {told['next']}"] + digest(told["lines"])))
+        fix = seen_failure(told["why"])
+        if fix:
+            print(f"SEEN BEFORE. What fixed it: {fix}")
+    elif code:                                     # the monitor could not say: the end of each stream
+        for path in (log, log.with_suffix(".err")):
+            print("\n".join(path.read_text("utf-8", "replace").splitlines()[-12:]))
+    return 1 if code else 0
+
+
+def main(argv: list[str]) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")
+    if argv[:1] == ["fixed"] and len(argv) > 1:
+        print("Noted." if remember_fix(" ".join(argv[1:])) else "No recent failure to attach that to.")
+        return 0
+    ensure_running()
+    if argv[:1] == ["affected"]:
+        return run_affected(argv[argv.index("--in") + 1] if "--in" in argv else os.getcwd())
+    if argv[:1] == ["wait"]:
+        return wait(float(argv[1]) if len(argv) > 1 else 9)
+    if argv[:1] == ["run"] and "--" in argv:
+        cut = argv.index("--")
+        folder = argv[argv.index("--in") + 1] if "--in" in argv[:cut] else os.getcwd()
+        name = argv[argv.index("--name") + 1] if "--name" in argv[:cut] else ""
+        return run_watched(folder, argv[cut + 1:], name)
+    if argv:
+        print(__doc__)
+        return 2
+    view = ask("/view")
+    print(short(view))
+    return 1 if (view.get("run") or {}).get("state") == "stopped" else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

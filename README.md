@@ -1,0 +1,134 @@
+# Spine
+
+**Spine by Red CodeK**: a lightweight build watcher that lets you and your AI see progress, catch the first error
+instantly, and find slow spots without reading logs. Created by na7mur.
+
+![The window during a build](docs/running.png)
+
+A small Windows program that watches your builds and tests and shows, live: the step it is on, roughly how long is left,
+the first error with the lines around it, and what is slow or stuck. It runs on your PC, on `127.0.0.1` only. No
+account, no AI needed, nothing uploaded. Its only outside request is the update check below.
+
+It also gives AI coding tools such as Claude a cheap way to know what happened, without reading whole logs.
+
+## Get it
+
+1. Download `Spine-Setup.exe` from [Releases](../../releases) and run it. It installs for your user only, with no
+   administrator rights.
+2. Pick what you want: start when you sign in, a desktop shortcut, and **Connect Claude Code** (the MCP server, a skill
+   and a small status line above the prompt).
+
+Uninstall it from Windows **Installed apps**. It removes everything it added and asks before deleting your run history.
+`spine-windows.zip` is the same program without an installer. It is not code-signed, so Windows SmartScreen may ask you
+to confirm.
+
+| Command | Does |
+| --- | --- |
+| `spine.exe` | start it and open the window |
+| `spine.exe --background` | start it with no window |
+| `spine.exe --stop` | stop it |
+
+## Updates
+
+An installed Spine updates itself: a minute after it starts, then daily, it asks GitHub for the latest release, checks
+the installer against the SHA-256 GitHub publishes, and installs it quietly, never during a build. Nothing about your PC
+is sent. To turn it off, put `{"auto_update": false}` in `%LOCALAPPDATA%\Spine\config.json`. The zip version does not
+update itself.
+
+## Use it with any project
+
+The easiest way is to run a command through `check.py` (needs Python 3.10+):
+
+```powershell
+python check.py run --in C:\code\my-project --name tests -- npm test
+```
+
+It prints only the outcome, and the window shows the run live. The same `--name` gets a time estimate next time.
+`python check.py` shows where things stand; `python check.py wait` returns the moment an error or a stall shows up.
+
+You can also just write a log file. The monitor follows:
+
+- files listed one per line in `%LOCALAPPDATA%\Spine\watch.txt`;
+- `*.log` files in the folders named in your `profiles.json`;
+- build-like logs in Claude Code's temporary session folders.
+
+Errors go to the same name ending in `.err`, if you split them.
+
+It understands pytest, Cargo, TypeScript, npm, MSBuild, Gradle, CMake, Go, Docker, PyInstaller and more. For its own
+steps, a build script prints lines like these (see `examples/build.ps1`):
+
+```
+=== Building ===
+[time] compile: 0:12
+[time] tests: 1:03
+Done: build finished
+```
+
+## Settings
+
+Put these in `%LOCALAPPDATA%\Spine` (all optional, see `examples/`):
+
+- `profiles.json`: per project: `name`, `folder` (part of its log path), `logs`, `errors` (extra patterns that mean
+  failure), `steps` (in order) and `junit` (a test report it writes).
+- `config.json`: `github_repo` (follow its GitHub Actions runs, needs a signed-in `gh`), `keep_running` (programs
+  the Free RAM button must leave alone) and `hide_words`.
+
+It uses port 8765. If another program holds that, it takes the next free one and `check.py` and `mcp_server.py` find it
+by themselves. `port` in `config.json` or `SPINE_PORT` picks another, and `SPINE_DATA` moves the data folder.
+
+## Use it from Claude or another MCP client
+
+Tick **Connect Claude Code** in the installer (needs Python), then start a new Claude Code session. It adds the MCP
+server `spine`, a skill that teaches Claude how to use it, and a line above the prompt such as
+`Spine: building 62% · 3m left`. Click it to open the window. It makes no AI calls.
+
+Claude can ask about a build at any moment, and can wait for the first error instead of reading logs or polling.
+
+| Tool | Gives |
+| --- | --- |
+| `build_status` | step, percent, ETA, step times, stalls |
+| `wait_for_first_error` | returns as soon as there is an error, a stall or a finished run |
+| `latest_failure` | the last failure, why, what to do, the lines around it |
+| `run_errors` | every error and warning of the run |
+| `slow_spots` | what is slow now, usual step times, the last slow report |
+| `runs_history` | the last ten runs |
+| `watch_status` / `watch_log` | whether your build is being followed, and follow its log |
+
+The line above the prompt also says whether this session's build is being watched.
+
+**Uses less of your AI plan:** Claude is woken when a run fails or ends instead of watching it; errors arrive as a short
+digest; Spine remembers what fixed an error and says so when it returns; and `python check.py affected` reruns only what
+your changes need (rules in `.spine.json`).
+
+**Export a chat:** type `/spine-export` in Claude Code to save the conversation as a text file for another reviewer. Ask
+for the files too and they are saved as a separate zip. Nothing is uploaded.
+
+For another MCP client, add `python <install folder>\mcp_server.py` as a stdio server and give it
+`skill/spine/SKILL.md` as instructions.
+
+The server is read-only. Because the client may be someone else's service, it removes paths, file and test names,
+tokens, e-mail addresses, your user name, your `hide_words` and quoted source lines before answering. This is pattern
+matching, so treat it as a safety net, not a guarantee.
+
+Plain HTTP works too: `GET http://127.0.0.1:8765/help` (or the port in the `port` file). HTTP answers are not scrubbed
+beyond your user name, and only your own PC can reach them.
+
+## Build it yourself
+
+```powershell
+cargo build --release
+```
+
+## Good to know
+
+- Windows only.
+- Logs and history stay in `%LOCALAPPDATA%\Spine`. Your Windows user name is hidden in what is shown and saved.
+- **Free RAM** asks idle programs to give memory back. It closes nothing.
+- Reaching it from another machine is not supported: it only listens on your own PC.
+
+## Licence
+
+Copyright (c) 2026 Red CodeK and na7mur. **All rights reserved.** The source is public to read, not open source. You may use the
+official release for yourself. Copying, changing, redistributing or rebuilding it needs written permission, and using
+this code or its documentation to train AI models, or to have an AI reproduce it, is not permitted. See
+[LICENSE](LICENSE). To ask for permission, open an issue.

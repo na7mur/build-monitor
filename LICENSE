@@ -1,0 +1,24 @@
+Spine
+Copyright (c) 2026 Red CodeK and na7mur. All rights reserved.
+
+This software, its source code, documentation and artwork are proprietary.
+
+You may:
+  * read the source code where Red CodeK publishes it;
+  * download, install and run the official releases for your own use, including at work.
+
+Without prior written permission from Red CodeK you may not:
+  * copy, modify, translate, merge or create derivative works of any part of it;
+  * redistribute, publish, sublicense, rent or sell it, in source or binary form;
+  * use it to build a competing or substantially similar product;
+  * use any part of it to train, fine-tune or evaluate AI or machine-learning models, or give it to an AI system to
+    reproduce, rewrite or re-implement it.
+
+Public visibility of this repository grants no licence beyond what is written here and what the hosting service's terms
+require. Permission requests: open an issue on the repository.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE
+WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL RED CODEK BE
+LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY ARISING FROM THE SOFTWARE OR ITS USE.
+
+Third-party libraries compiled into the program keep their own licences (see THIRD-PARTY.md).

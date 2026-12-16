@@ -1,0 +1,10 @@
+[
+  {
+    "name": "Example Web App",
+    "folder": "example-web-app",
+    "logs": ["C:\\code\\example-web-app\\logs"],
+    "errors": ["^Deploy failed"],
+    "steps": ["install", "compile", "tests", "package"],
+    "junit": "C:\\code\\example-web-app\\test-results\\junit.xml"
+  }
+]

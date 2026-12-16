@@ -17,11 +17,8 @@ cargo test --offline -q
 step "tests"
 cargo build --offline --release -q
 step "program"
-mkdir -p out && cp target/release/spine_setup.exe out/spine-remove.exe
+mkdir -p out
 "$LOCALAPPDATA/Programs/Inno Setup 6/ISCC.exe" //Q installer/spine.iss
 step "installer files"
-SPINE_PAYLOAD="$(cygpath -w "$PWD/out/Spine-Core.exe")" cargo build --offline --release -q --bin spine_setup
-cp target/release/spine_setup.exe out/Spine-Setup.exe
-step "installer window"
 ls -la out/*.exe
 echo "Done: Spine built"

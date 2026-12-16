@@ -1,6 +1,6 @@
 ; Spine. Copyright (c) 2026 Red CodeK, part of Spine. All rights reserved.
 ; Proprietary: no copying, redistribution, derivative works or AI training without written permission. See LICENSE.
-#define Version "0.5.0"
+#define Version "0.5.1"
 #define Brand "Red CodeK"
 
 [Setup]
@@ -8,35 +8,42 @@ AppId={{7C1D9B52-6E0E-4C55-9C0B-5B1E0F6A2D31}
 AppName=Spine
 AppVersion={#Version}
 AppVerName=Spine {#Version}
-AppPublisher={#Brand}
+AppPublisher=nazmur
 AppCopyright=Copyright (c) 2026 {#Brand} and na7mur. All rights reserved.
-VersionInfoCompany={#Brand}
+VersionInfoCompany=nazmur
+VersionInfoProductName=Spine
+VersionInfoDescription=Spine Setup
+VersionInfoCopyright=Copyright (c) 2026 Red CodeK and na7mur. All rights reserved.
+VersionInfoProductVersion={#Version}
 VersionInfoVersion={#Version}
 PrivilegesRequired=lowest
 DefaultDirName={localappdata}\Programs\Spine
 DisableDirPage=yes
 DisableProgramGroupPage=yes
-DisableWelcomePage=no
-WizardStyle=modern
+DisableWelcomePage=yes
+DisableReadyPage=yes
+WizardStyle=modern dark
 WizardImageFile=..\assets\wizard.bmp
 WizardSmallImageFile=..\assets\small.bmp
 SetupIconFile=..\assets\spine.ico
 UninstallDisplayIcon={app}\spine.exe
 UninstallDisplayName=Spine by nazmur
-LicenseFile=..\LICENSE
 OutputDir=..\out
-OutputBaseFilename=Spine-Core
+OutputBaseFilename=Spine-Setup
 Compression=lzma2/max
 SolidCompression=yes
 ArchitecturesAllowed=x64compatible
-; Spine has no window to ask to close: the code below stops it and starts it again, with no prompt.
-CloseApplications=no
+; Whatever holds Spine's files is closed without asking, and started again below.
+CloseApplications=force
+RestartApplications=no
 
 [Messages]
-WelcomeLabel1=Spine by {#Brand}
-WelcomeLabel2=A lightweight build watcher.%n%nSee progress, catch the first error at once and find slow spots, without reading logs. Your AI can see the same.%n%nEverything stays on this PC.
+WizardSelectTasks=Spine
+SelectTasksDesc=by nazmur
+SelectTasksLabel2=A build monitor. Pick what you want, then press Install.
+ButtonNext=&Install
 FinishedHeadingLabel=Spine is ready
-FinishedLabel=It watches builds and tests in the background and keeps itself up to date. Open it any time from the Start menu.
+FinishedLabel=It watches builds and tests in the background and keeps itself up to date.
 
 [Tasks]
 Name: startup; Description: "Start Spine when I sign in (no window)"
@@ -45,12 +52,10 @@ Name: claude; Description: "Connect Claude Code (MCP server, skill and status li
 
 [Files]
 Source: "..\target\release\spine.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\out\spine-remove.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\check.py"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\mcp_server.py"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\export_chat.py"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\update.ps1"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\claude-connect.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\THIRD-PARTY.md"; DestDir: "{app}"; Flags: ignoreversion
@@ -58,17 +63,22 @@ Source: "..\examples\*"; DestDir: "{app}\examples"; Flags: ignoreversion
 Source: "..\skill\*"; DestDir: "{app}\skill"; Flags: ignoreversion recursesubdirs
 Source: "..\mod\*"; DestDir: "{app}\mod"; Flags: ignoreversion recursesubdirs
 
+; Left by earlier versions.
+[InstallDelete]
+Type: files; Name: "{app}\spine-remove.exe"
+Type: files; Name: "{app}\claude-connect.ps1"
+
 [Icons]
 Name: "{userprograms}\Spine"; Filename: "{app}\spine.exe"
 Name: "{userdesktop}\Spine"; Filename: "{app}\spine.exe"; Tasks: desktop
 Name: "{userstartup}\Spine"; Filename: "{app}\spine.exe"; Parameters: "--background"; Tasks: startup
 
 [Run]
-Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\claude-connect.ps1"""; Flags: runhidden waituntilterminated; StatusMsg: "Connecting Claude Code..."; Tasks: claude
+Filename: "{app}\spine.exe"; Parameters: "--connect-claude"; Flags: waituntilterminated; StatusMsg: "Connecting Claude Code..."; Tasks: claude
 Filename: "{app}\spine.exe"; Description: "Launch Spine now"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
-Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\claude-connect.ps1"" -Remove"; Flags: runhidden waituntilterminated; RunOnceId: "claude"
+Filename: "{app}\spine.exe"; Parameters: "--disconnect-claude"; Flags: waituntilterminated; RunOnceId: "claude"
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\__pycache__"
@@ -91,20 +101,17 @@ begin
   Result := Exec(ExpandConstant('{cmd}'), '/c tasklist /nh /fi "imagename eq spine.exe" | find /i "spine.exe"', '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
 end;
 
-// Asks Spine to quit, then ends any copy still running from the install folder (never another spine.exe).
+// Asks Spine to quit.  A copy that does not is handled by CloseApplications and the rename below.
 procedure StopSpine;
 var
   Code: Integer;
-  Exe, Script: String;
+  Exe: String;
 begin
   Exe := ExpandConstant('{app}\spine.exe');
   if not FileExists(Exe) then
     exit;
   Exec(Exe, '--stop', '', SW_HIDE, ewWaitUntilTerminated, Code);
   Sleep(800);
-  StringChangeEx(Exe, '''', '''''', True);
-  Script := '$p = Get-Process spine -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq ''' + Exe + ''' }; if ($p) { $p | Stop-Process -Force; $p | Wait-Process -Timeout 5 }';
-  Exec(ExpandConstant('{sysnative}\WindowsPowerShell\v1.0\powershell.exe'), '-NoProfile -Command "' + Script + '"', '', SW_HIDE, ewWaitUntilTerminated, Code);
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -121,11 +128,61 @@ begin
   Result := '';
 end;
 
-// Windows "Installed apps" opens Spine's own uninstall window.
-procedure OwnUninstaller;
+// The logo's five bars, which fill one after another while the files are copied.
+var
+  Bars: array[0..4] of TPanel;
+  Tracks: array[0..4] of TPanel;
+
+function NewPanel(Left, Top, Width: Integer; Color: TColor): TPanel;
 begin
-  RegWriteStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{7C1D9B52-6E0E-4C55-9C0B-5B1E0F6A2D31}_is1',
-    'UninstallString', '"' + ExpandConstant('{app}\spine-remove.exe') + '"');
+  Result := TPanel.Create(WizardForm);
+  Result.Parent := WizardForm.InstallingPage;
+  Result.BevelOuter := bvNone;
+  Result.ParentBackground := False;
+  Result.StyleElements := [];
+  Result.Color := Color;
+  Result.SetBounds(Left, Top, Width, ScaleY(14));
+end;
+
+procedure InitializeWizard;
+var
+  I, Top, Wide: Integer;
+  Colors: array[0..4] of TColor;
+begin
+  // Delphi colours are written blue, green, red.
+  Colors[0] := $FF8C5B;
+  Colors[1] := $FF8C5B;
+  Colors[2] := $7AC243;
+  Colors[3] := $4AB6F0;
+  Colors[4] := $4AB6F0;
+  WizardForm.ProgressGauge.Visible := False;
+  Top := WizardForm.ProgressGauge.Top;
+  Wide := WizardForm.ProgressGauge.Width;
+  for I := 0 to 4 do
+  begin
+    Tracks[I] := NewPanel(WizardForm.ProgressGauge.Left, Top + I * ScaleY(24), Wide, $2F2521);
+    Bars[I] := NewPanel(WizardForm.ProgressGauge.Left, Top + I * ScaleY(24), 0, Colors[I]);
+    Bars[I].BringToFront;
+  end;
+end;
+
+procedure CurInstallProgressChanged(CurProgress, MaxProgress: Integer);
+var
+  I, Part, Done: Integer;
+begin
+  if MaxProgress <= 0 then
+    exit;
+  // 500 steps over the whole copy, 100 to a bar.
+  Done := Round(500.0 * CurProgress / MaxProgress);
+  for I := 0 to 4 do
+  begin
+    Part := Done - I * 100;
+    if Part < 0 then
+      Part := 0;
+    if Part > 100 then
+      Part := 100;
+    Bars[I].Width := Tracks[I].Width * Part div 100;
+  end;
 end;
 
 // Put it back the way it was: running in the background.
@@ -133,8 +190,6 @@ procedure CurStepChanged(Step: TSetupStep);
 var
   Code: Integer;
 begin
-  if Step = ssPostInstall then
-    OwnUninstaller;
   if (Step = ssPostInstall) and (WasRunning or WizardSilent) then
     Exec(ExpandConstant('{app}\spine.exe'), '--background', '', SW_HIDE, ewNoWait, Code);
 end;

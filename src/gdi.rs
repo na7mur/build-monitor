@@ -378,7 +378,8 @@ pub fn run(shape: &Shape, k: f32, handle: Proc) {
     unsafe {
         let instance = GetModuleHandleW(std::ptr::null());
         let window_class = WNDCLASSW {
-            style: 0x0002_0000,
+            // No CS_DROPSHADOW: Windows already shades the window, and a second shadow looks like a ghost copy.
+            style: 0,
             proc: handle,
             cls: 0,
             wnd: 0,

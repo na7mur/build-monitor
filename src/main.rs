@@ -6,6 +6,7 @@
 //! GET /status  /runs  /errors/latest  /slow  /view  /events (SSE)  /health  /  (the page)
 #![windows_subsystem = "windows"]
 
+mod claude;
 mod jobs;
 mod procs;
 mod ram;
@@ -266,6 +267,16 @@ fn main() {
     if wanted("--version") {
         println!("{}", env!("CARGO_PKG_VERSION"));
         return;
+    }
+    if wanted("--connect-claude") || wanted("--disconnect-claude") {
+        let here = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(PathBuf::from))
+            .unwrap_or_default();
+        std::process::exit(i32::from(!claude::connect(
+            &here,
+            wanted("--disconnect-claude"),
+        )));
     }
     if wanted("--window") {
         window::run(data_folder());

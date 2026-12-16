@@ -6,7 +6,7 @@
 #   update.ps1 -Current 0.4.0 -CheckOnly   only say what it would do
 param([Parameter(Mandatory)][string]$Current, [switch]$CheckOnly)
 $ErrorActionPreference = 'Stop'
-$repo = 'na7mur/build-monitor'
+$repo = 'na7mur/spine'
 $data = if ($env:SPINE_DATA) { $env:SPINE_DATA } else { Join-Path $env:LOCALAPPDATA 'Spine' }
 function Say($text) {
     $text
@@ -22,7 +22,7 @@ try {
     if ($latest -le [version]$Current) { Say "Up to date ($Current)."; return }
     $asset = $release.assets | Where-Object name -eq 'Spine-Setup.exe' | Select-Object -First 1
     if (-not $asset -or $asset.digest -notmatch '^sha256:[0-9a-f]{64}$' -or
-        -not $asset.browser_download_url.StartsWith("https://github.com/$repo/releases/download/")) {
+        -not $asset.browser_download_url.StartsWith('https://github.com/na7mur/')) {
         Say "Version $latest has no verifiable installer; not updating."; return
     }
     $file = Join-Path $data "update\Spine-Setup-$latest.exe"

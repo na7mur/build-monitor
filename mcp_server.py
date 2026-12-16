@@ -251,7 +251,7 @@ def handle(message: dict):
     method, params = message.get("method"), message.get("params") or {}
     if method == "initialize":
         return {"protocolVersion": params.get("protocolVersion", "2024-11-05"), "capabilities": {"tools": {}},
-                "serverInfo": {"name": "spine", "version": "0.4.0"}}
+                "serverInfo": {"name": "spine", "version": "0.4.1"}}
     if method == "ping":
         return {}
     if method == "tools/list":

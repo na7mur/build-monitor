@@ -1,4 +1,4 @@
-# Spine
+# Spine: build monitor
 
 **Spine by Red CodeK**: a lightweight build watcher that lets you and your AI see progress, catch the first error
 instantly, and find slow spots without reading logs. Created by na7mur.

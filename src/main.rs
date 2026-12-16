@@ -297,6 +297,7 @@ fn main() {
         None => saved.into_iter().chain([first]).find(|&p| ours(p)),
     };
     if wanted("--stop") {
+        monitor_core::gdi::shut("SpineWindow");
         if let Some(port) = running {
             if let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) {
                 let _ = write!(

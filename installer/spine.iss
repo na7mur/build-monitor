@@ -106,7 +106,12 @@ procedure StopSpine;
 var
   Code: Integer;
   Exe: String;
+  Window: HWND;
 begin
+  // The open window is a process of its own, and older versions do not close it on --stop.
+  Window := FindWindowByClassName('SpineWindow');
+  if Window <> 0 then
+    PostMessage(Window, $0010, 0, 0);
   Exe := ExpandConstant('{app}\spine.exe');
   if not FileExists(Exe) then
     exit;

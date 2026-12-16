@@ -63,6 +63,14 @@ struct StartupInput {
     no_codecs: i32,
 }
 
+#[repr(C)]
+struct TrackEvent {
+    size: u32,
+    flags: u32,
+    window: HANDLE,
+    hover: u32,
+}
+
 #[link(name = "user32")]
 extern "system" {
     fn RegisterClassW(class: *const WNDCLASSW) -> u16;
@@ -104,6 +112,9 @@ extern "system" {
     fn IsIconic(w: HANDLE) -> i32;
     fn ShowWindow(w: HANDLE, cmd: i32) -> i32;
     fn SetForegroundWindow(w: HANDLE) -> i32;
+    fn SetCursor(cursor: HANDLE) -> HANDLE;
+    fn TrackMouseEvent(event: *mut TrackEvent) -> i32;
+    fn PostMessageW(w: HANDLE, m: u32, wp: usize, lp: isize) -> i32;
     fn AdjustWindowRectEx(r: *mut RECT, style: u32, menu: i32, ex: u32) -> i32;
 }
 #[link(name = "gdi32")]
@@ -474,5 +485,35 @@ pub fn focus(class: &str) -> bool {
         }
         SetForegroundWindow(window);
         true
+    }
+}
+
+/// The pointing hand, for something that can be clicked.
+pub fn hand() {
+    // SAFETY: a built-in cursor, loaded and set.
+    unsafe { SetCursor(LoadCursorW(std::ptr::null_mut(), 32649)) };
+}
+
+/// Asks for one message (WM_MOUSELEAVE) when the mouse leaves the window.
+pub fn watch_leave(window: HANDLE) {
+    let mut event = TrackEvent {
+        size: std::mem::size_of::<TrackEvent>() as u32,
+        flags: 2,
+        window,
+        hover: 0,
+    };
+    // SAFETY: a live structure of the size it says.
+    unsafe { TrackMouseEvent(&mut event) };
+}
+
+/// Asks an open window of this class to close.
+pub fn shut(class: &str) {
+    let class = wide(class);
+    // SAFETY: a live, terminated string; WM_CLOSE is a plain request.
+    unsafe {
+        let window = FindWindowW(class.as_ptr(), std::ptr::null());
+        if !window.is_null() {
+            PostMessageW(window, 0x0010, 0, 0);
+        }
     }
 }

@@ -38,6 +38,8 @@ struct State {
     chosen: String,
     /// Free RAM says what it would do before it does it.
     asked_ram: bool,
+    /// Where the mouse is, while it is over the window.
+    mouse: Option<(f32, f32)>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -209,12 +211,42 @@ fn rows(s: &State) -> Vec<(String, u32, bool)> {
     page.0
 }
 
+/// Everything that can be clicked, as (x, y, width, height).  Drawing, the cursor and the hover use the same list.
+fn targets() -> Vec<(f32, f32, f32, f32)> {
+    let w = W as f32;
+    let mut all = vec![
+        (w - 160.0, 16.0, 58.0, 26.0),
+        (w - 86.0, 14.0, 32.0, 30.0),
+        (w - 50.0, 14.0, 32.0, 30.0),
+    ];
+    all.extend((0..TABS.len()).map(|i| (24.0 + i as f32 * 99.0, 50.0, 95.0, 28.0)));
+    all.extend(BUTTONS.iter().map(|&(_, x, width)| (x, 566.0, width, 34.0)));
+    all
+}
+
+fn within(at: (f32, f32), r: (f32, f32, f32, f32)) -> bool {
+    at.0 >= r.0 && at.0 <= r.0 + r.2 && at.1 >= r.1 && at.1 <= r.1 + r.3
+}
+
+fn hot(s: &State, x: f32, y: f32) -> bool {
+    s.mouse.is_some_and(|m| {
+        targets()
+            .into_iter()
+            .any(|r| within((x, y), r) && within(m, r))
+    })
+}
+
 /// Title, history arrows, tabs and the bottom buttons: the same on every page.
 fn frame(c: &Canvas, s: &State) {
     let w = W as f32;
     c.fill(0.0, 0.0, w, H as f32, 0.0, gdi::BG);
     c.text((24.0, 28.0), "Spine", 24.0, gdi::TEXT, true, true);
     c.text((90.0, 31.0), "by nazmur", 13.0, gdi::DIM, false, true);
+    for r in targets().into_iter().take(3) {
+        if s.mouse.is_some_and(|m| within(m, r)) {
+            c.fill(r.0, r.1, r.2, r.3, 8.0, gdi::LINE);
+        }
+    }
     c.text_right((w - 104.0, 30.0), "Web \u{2197}", 13.0, gdi::DIM);
     c.text((w - 70.0, 28.0), "\u{2039}", 26.0, gdi::TEXT, false, false);
     let newer = if s.chosen.is_empty() {
@@ -226,14 +258,14 @@ fn frame(c: &Canvas, s: &State) {
     for (i, name) in TABS.iter().enumerate() {
         let x = 24.0 + i as f32 * 99.0;
         let on = i == s.tab;
-        c.fill(
-            x,
-            50.0,
-            95.0,
-            28.0,
-            9.0,
-            if on { gdi::BLUE } else { gdi::CARD },
-        );
+        let back = if on {
+            gdi::BLUE
+        } else if hot(s, x + 1.0, 51.0) {
+            gdi::LINE
+        } else {
+            gdi::CARD
+        };
+        c.fill(x, 50.0, 95.0, 28.0, 9.0, back);
         c.text(
             (x + 47.5, 64.0),
             name,
@@ -244,8 +276,23 @@ fn frame(c: &Canvas, s: &State) {
         );
     }
     for (label, x, width) in BUTTONS {
-        c.fill(x, 566.0, width, 34.0, 10.0, gdi::CARD);
-        c.outline(x, 566.0, width, 34.0, 10.0, gdi::LINE);
+        let over = hot(s, x + 1.0, 567.0);
+        c.fill(
+            x,
+            566.0,
+            width,
+            34.0,
+            10.0,
+            if over { gdi::LINE } else { gdi::CARD },
+        );
+        c.outline(
+            x,
+            566.0,
+            width,
+            34.0,
+            10.0,
+            if over { gdi::BLUE } else { gdi::LINE },
+        );
         c.text(
             (x + width / 2.0, 583.0),
             label,
@@ -617,6 +664,41 @@ unsafe extern "system" fn handle(window: HANDLE, message: u32, wp: usize, lp: is
             });
             redraw();
         }
+        0x0200 => {
+            with_state(|s| {
+                let at = (
+                    (lp & 0xFFFF) as i16 as f32 / s.scale,
+                    ((lp >> 16) & 0xFFFF) as i16 as f32 / s.scale,
+                );
+                // Redraw only when what is under the mouse changes.
+                let under = |m: Option<(f32, f32)>| {
+                    m.and_then(|m| targets().into_iter().position(|r| within(m, r)))
+                };
+                let changed = under(s.mouse) != under(Some(at));
+                s.mouse = Some(at);
+                if changed {
+                    redraw();
+                }
+            });
+            gdi::watch_leave(window);
+        }
+        0x02A3 => {
+            with_state(|s| s.mouse = None);
+            redraw();
+        }
+        // The hand over anything clickable inside the window; the usual arrows and resize cursors elsewhere.
+        0x0020 if lp & 0xFFFF == 1 => {
+            let over = with_state(|s| {
+                s.mouse
+                    .is_some_and(|m| targets().into_iter().any(|r| within(m, r)))
+            });
+            if over == Some(true) {
+                gdi::hand();
+                return 1;
+            }
+            // SAFETY: the default handling of a message for our window.
+            return unsafe { gdi::DefWindowProcW(window, message, wp, lp) };
+        }
         // The wheel scrolls the text pages.
         0x020A => {
             let down = ((wp >> 16) as u16 as i16) < 0;
@@ -654,6 +736,7 @@ pub fn run(data: PathBuf) {
         scroll: 0,
         chosen: String::new(),
         asked_ram: false,
+        mouse: None,
     });
     std::thread::spawn(move || poll(data));
     let shape = gdi::Shape {

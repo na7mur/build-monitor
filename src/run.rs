@@ -54,6 +54,19 @@ mod tests {
     }
 
     #[test]
+    fn a_run_without_steps_still_shows_activity() {
+        let run = fed(&[
+            "[check] run: search",
+            "collected 4 items",
+            "tests/a.py::one PASSED [ 25%]",
+            "tests/a.py::two FAILED [ 50%]",
+        ]);
+        assert_eq!(run.counter(), "2 of 4 tests");
+        assert_eq!(run.test_percent(), 50);
+        assert_eq!(run.last_line, "tests/a.py::two FAILED [ 50%]");
+    }
+
+    #[test]
     fn a_done_line_passes_the_run() {
         let run = fed(&["[time] compile: 0:12", "Done: all good"]);
         assert_eq!(run.state, State::Passed);
@@ -205,6 +218,10 @@ pub struct Run {
     pub project: Option<String>,
     /// A project's own error patterns (profiles.json).
     pub extra: Vec<regex::Regex>,
+    /// The newest thing the run wrote, for a run whose steps say little.
+    last_line: String,
+    /// How many tests the runner said it would run.
+    expected: usize,
 }
 
 impl Run {
@@ -269,6 +286,8 @@ impl Run {
             task: None,
             project: None,
             extra: vec![],
+            last_line: String::new(),
+            expected: 0,
         }
     }
 
@@ -375,7 +394,58 @@ impl Run {
             && !re!(ERROR).is_match(line)
     }
 
+    /// Remembers the newest line, and counts tests where the runner prints one per line.
+    fn activity(&mut self, line: &str) {
+        let text = line.trim();
+        if text.is_empty() || text.starts_with("[check]") {
+            return;
+        }
+        self.last_line = cut(text, 200).to_string();
+        if let Some(c) = re!(r"^collected (\d+) items?").captures(text) {
+            self.expected = c[1].parse().unwrap_or(0);
+        }
+        // pytest -v ("file::test PASSED [ 12%]") and cargo test ("test name ... ok").
+        let one = re!(r"::.*\s(PASSED|FAILED|SKIPPED|ERROR|XFAIL|XPASS)(?:\s+\[\s*(\d+)%\])?$")
+            .captures(text)
+            .or_else(|| re!(r"^test .+ \.\.\. (ok|FAILED|ignored)()").captures(text));
+        if let Some(c) = one {
+            self.done += 1;
+            if matches!(&c[1], "FAILED" | "ERROR") {
+                self.bad += 1;
+            }
+            if let Some(p) = c.get(2).and_then(|p| p.as_str().parse().ok()) {
+                self.percent = p;
+            }
+        }
+    }
+
+    /// A counter worth showing while there is no time estimate: "42 of 130 tests", "17 crates compiled".
+    fn counter(&self) -> String {
+        let done = self.done + self.partial_done;
+        if done > 0 && self.expected > 0 {
+            format!("{done} of {} tests", self.expected)
+        } else if done > 0 {
+            format!("{done} tests run")
+        } else if self.crates > 0 {
+            format!("{} crates, now {}", self.crates, self.crate_name)
+        } else {
+            String::new()
+        }
+    }
+
+    /// How far the tests are, from the runner's own figures; 0 when it gives none.
+    fn test_percent(&self) -> u32 {
+        if self.percent > 0 {
+            self.percent
+        } else if self.expected > 0 {
+            (100 * (self.done + self.partial_done).min(self.expected) / self.expected) as u32
+        } else {
+            0
+        }
+    }
+
     pub fn feed(&mut self, h: &History, line: &str, is_error: bool, now: f64) {
+        self.activity(line);
         if let Some(name) = line.strip_prefix("[check] run: ") {
             self.task = Some(cut(name.trim(), 60).replace('|', "/"));
             self.kind = "task";
@@ -954,6 +1024,7 @@ impl Run {
             broke
         };
         let mut data = json!({
+            "last_line": self.last_line, "counter": self.counter(),
             "id": self.id, "state": self.state.name(), "kind": self.kind, "log": self.path.to_string_lossy(),
             "started": self.created, "elapsed": round(elapsed),
             "step": step, "tests": {"done": self.done + self.partial_done, "failed": self.tests_failed()},
@@ -984,7 +1055,7 @@ impl Run {
                     .as_ref()
                     .is_some_and(|t| h.usual(self.kind, t).is_none())
                 {
-                    map.insert("percent".into(), json!(0));
+                    map.insert("percent".into(), json!(self.test_percent()));
                     map.insert("no_estimate".into(), json!(true));
                 }
             }

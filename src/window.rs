@@ -501,6 +501,11 @@ fn job_card(c: &Canvas, job: &Value) {
     c.text((42.0, 194.0), &short(now, 54), 13.0, gdi::DIM, false, true);
 }
 
+/// A running build with no time to measure against.
+fn unknown(run: &Value) -> bool {
+    run["no_estimate"] == true
+}
+
 fn main_page(c: &Canvas, s: &State) {
     let w = W as f32;
     let job = job_of(s);
@@ -543,10 +548,13 @@ fn main_page(c: &Canvas, s: &State) {
         "Press Start Spine below.".to_string()
     } else if state == "running" {
         let step = run["step"].as_str().unwrap_or("");
-        format!(
-            "{step} \u{b7} {} left",
-            span(run["left"].as_f64().unwrap_or(0.0))
-        )
+        match run["left"].as_f64().filter(|l| *l >= 1.0 && !unknown(run)) {
+            Some(left) => format!("{step} \u{b7} {} left", span(left)),
+            None => format!(
+                "{step} \u{b7} running {}",
+                span(run["elapsed"].as_f64().unwrap_or(0.0))
+            ),
+        }
     } else if state.is_empty() {
         "This window updates when a build or test starts.".to_string()
     } else {
@@ -579,9 +587,59 @@ fn main_page(c: &Canvas, s: &State) {
     if !s.online {
         return;
     }
-    bar(c, top + 92.0, percent, tone);
+    if state == "running" && unknown(run) && percent <= 0.0 {
+        // Nothing to measure against: a block that travels says "working" without claiming a figure.
+        let width = w - 84.0;
+        let at = (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis())
+            % 1600) as f32
+            / 1600.0;
+        let from = at * (width + 90.0) - 90.0;
+        c.fill(42.0, top + 92.0, width, 10.0, 5.0, gdi::TRACK);
+        let (left, right) = (from.max(0.0), (from + 90.0).min(width));
+        if right - left > 10.0 {
+            c.fill(42.0 + left, top + 92.0, right - left, 10.0, 5.0, tone);
+        }
+    } else {
+        bar(c, top + 92.0, percent, tone);
+    }
 
     let mut y = top + 156.0;
+    // A run with one step or none would look idle: show what it is writing instead.
+    if state == "running" && steps.len() <= 1 {
+        let counter = run["counter"].as_str().unwrap_or("");
+        if !counter.is_empty() {
+            c.text((24.0, y), &short(counter, 52), 16.0, gdi::TEXT, true, true);
+            y += 28.0;
+        }
+        c.text((24.0, y), "Latest output", 12.0, gdi::DIM, false, true);
+        y += 20.0;
+        let line: Vec<char> = run["last_line"].as_str().unwrap_or("").chars().collect();
+        for part in line.chunks(60).take(3) {
+            c.text(
+                (24.0, y),
+                &part.iter().collect::<String>(),
+                12.0,
+                gdi::TEXT,
+                false,
+                true,
+            );
+            y += 18.0;
+        }
+        let quiet = run["quiet_for"].as_f64().unwrap_or(0.0);
+        if quiet >= 30.0 {
+            c.text(
+                (24.0, y + 8.0),
+                &format!("Nothing new written for {}", span(quiet)),
+                12.0,
+                gdi::AMBER,
+                false,
+                true,
+            );
+        }
+        return;
+    }
     // Instant steps are noise once they are done; the newest rows win.
     let shown: Vec<&Value> = steps
         .iter()
@@ -952,7 +1010,21 @@ unsafe extern "system" fn handle(window: HANDLE, message: u32, wp: usize, lp: is
         0x0113 => {
             // Twice a second is plenty; the faster timer is for the installer's animation.
             // SAFETY: our own live window.
-            unsafe { gdi::SetTimer(window, 1, 500, std::ptr::null()) };
+            let moving = with_state(|s| {
+                let run = &s.view["run"];
+                s.tab == 0
+                    && run["state"] == "running"
+                    && unknown(run)
+                    && run["percent"].as_f64().unwrap_or(0.0) <= 0.0
+            });
+            unsafe {
+                gdi::SetTimer(
+                    window,
+                    1,
+                    if moving == Some(true) { 60 } else { 500 },
+                    std::ptr::null(),
+                )
+            };
             redraw();
         }
         0x0201 => {

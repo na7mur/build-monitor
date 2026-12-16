@@ -1,7 +1,7 @@
 # Spine: build monitor
 
-**Spine by Red CodeK**: a lightweight build watcher that lets you and your AI see progress, catch the first error
-instantly, and find slow spots without reading logs. Created by na7mur.
+**Spine by nazmur**: a lightweight build watcher that lets you and your AI see progress, catch the first error
+instantly, and find slow spots without reading logs.
 
 **[Download the latest release](../../releases/latest)** · Windows · no administrator rights · updates itself
 
@@ -20,7 +20,6 @@ It also gives AI coding tools such as Claude a cheap way to know what happened, 
 2. Pick what you want: start when you sign in, a desktop shortcut, and **Connect Claude Code** (the MCP server, a skill
    and a status line with a panel above the prompt).
 
-![The installer](docs/installer.png)
 
 Uninstall it from Windows **Installed apps**. It removes everything it added and asks before deleting your run history.
 `spine-windows.zip` is the same program without an installer. It is not code-signed, so Windows SmartScreen may ask you

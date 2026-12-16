@@ -23,6 +23,8 @@ jobs:
           if ($LASTEXITCODE) { exit 1 }
           cargo build --release --locked
           if ($LASTEXITCODE) { exit 1 }
+          New-Item -ItemType Directory out -Force | Out-Null
+          Copy-Item target\release\spine_setup.exe out\spine-remove.exe
       - name: Make the installer and the zip
         shell: pwsh
         run: |
@@ -30,6 +32,11 @@ jobs:
           if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
           & $iscc /Q installer\spine.iss
           if ($LASTEXITCODE) { exit 1 }
+          $env:SPINE_PAYLOAD = "$PWD\out\Spine-Core.exe"
+          $env:RUSTFLAGS = "--remap-path-prefix=$PWD=. --remap-path-prefix=$env:USERPROFILE=~ -C link-arg=/PDBALTPATH:%_PDB% -C target-feature=+crt-static"
+          cargo build --release --locked --bin spine_setup
+          if ($LASTEXITCODE) { exit 1 }
+          Copy-Item target\release\spine_setup.exe out\Spine-Setup.exe
           New-Item -ItemType Directory out\spine | Out-Null
           Copy-Item target\release\spine.exe, check.py, mcp_server.py, export_chat.py, update.ps1, claude-connect.ps1, README.md, LICENSE, THIRD-PARTY.md out\spine
           Copy-Item examples, skill, mod out\spine -Recurse

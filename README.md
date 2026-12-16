@@ -28,7 +28,7 @@ to confirm.
 
 | Command | Does |
 | --- | --- |
-| `spine.exe` | start it and open the window |
+| `spine.exe` | start it and open its own small window |
 | `spine.exe --background` | start it with no window |
 | `spine.exe --stop` | stop it |
 

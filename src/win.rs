@@ -122,12 +122,6 @@ extern "system" {
 
 #[link(name = "user32")]
 extern "system" {
-    fn EnumWindows(cb: unsafe extern "system" fn(HANDLE, isize) -> i32, data: isize) -> i32;
-    fn GetWindowTextW(w: HANDLE, text: *mut u16, max: i32) -> i32;
-    fn IsWindowVisible(w: HANDLE) -> i32;
-    fn IsIconic(w: HANDLE) -> i32;
-    fn ShowWindow(w: HANDLE, cmd: i32) -> i32;
-    fn SetForegroundWindow(w: HANDLE) -> i32;
     fn GetForegroundWindow() -> HANDLE;
     fn GetWindowThreadProcessId(w: HANDLE, pid: *mut u32) -> u32;
 }
@@ -348,57 +342,8 @@ pub fn foreground_pid() -> u32 {
     pid
 }
 
-/// The page's title, alone or after a percent or a result mark.  Not another "... Spine".
-fn own_title(title: &str) -> bool {
-    title.strip_suffix("Spine").is_some_and(|before| {
-        before.is_empty()
-            || before.ends_with("% ")
-            || (before.ends_with(' ') && before.chars().count() == 2)
-    })
-}
-
-unsafe extern "system" fn find_ours(window: HANDLE, data: isize) -> i32 {
-    let mut title = [0u16; 200];
-    // SAFETY: title holds 200 characters.
-    let n = unsafe { GetWindowTextW(window, title.as_mut_ptr(), 200) };
-    let text = String::from_utf16_lossy(&title[..n.max(0) as usize]);
-    // SAFETY: window was handed to us by EnumWindows.
-    if own_title(&text) && unsafe { IsWindowVisible(window) } != 0 {
-        // SAFETY: data is the address of `found` in focus_window, alive for the whole call.
-        unsafe { *(data as *mut isize) = window as isize };
-    }
-    1
-}
-
-/// Brings the monitor's own window forward if one is open.
-pub fn focus_window() -> bool {
-    let mut found: isize = 0;
-    // SAFETY: the callback only writes to `found`, which outlives the call.
-    unsafe { EnumWindows(find_ours, &mut found as *mut isize as isize) };
-    if found == 0 {
-        return false;
-    }
-    let window = found as HANDLE;
-    // SAFETY: window came from EnumWindows.
-    if unsafe { IsIconic(window) } != 0 {
-        // SAFETY: same window; 9 = restore.
-        unsafe { ShowWindow(window, 9) };
-    }
-    // SAFETY: same window.
-    unsafe { SetForegroundWindow(window) };
-    true
-}
-
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn only_its_own_window_counts() {
-        assert!(["Spine", "48% Spine", "\u{2713} Spine"]
-            .iter()
-            .all(|t| super::own_title(t)));
-        assert!(!super::own_title("Acme Spine"));
-    }
-
     /// Free RAM's one action, on a process of our own only.
     #[test]
     fn trimming_a_process_leaves_it_running() {

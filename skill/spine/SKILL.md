@@ -19,6 +19,9 @@ python "$env:LOCALAPPDATA\Programs\Spine\check.py" run --in <project folder> --n
 ```
 
 - It prints only the outcome: the exit code, the test summary and, on failure, why and the lines around it.
+- **Only the command's real exit code can make a run pass.** `NOT A PASS:` (exit 2, state `unsure`) means the code
+  was 0 but something says the tests did not all pass or run: none ran, fewer than collected, a failure the script
+  swallowed, or only part of them ran (`resume`). Never report such a run as passed.
 - Keep the same `--name` for the same kind of run: the next one then has a time estimate.
 - For a long run, start it in the background, then call `wait_for_first_error`.
 

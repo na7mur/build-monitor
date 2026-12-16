@@ -17,6 +17,8 @@ cargo test --offline -q
 step "tests"
 cargo build --offline --release -q
 step "program"
+python -m unittest -q test_spine
+step "script tests"
 mkdir -p out
 "$LOCALAPPDATA/Programs/Inno Setup 6/ISCC.exe" //Q installer/spine.iss
 step "installer files"

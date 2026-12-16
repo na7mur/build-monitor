@@ -57,6 +57,12 @@ python "$env:LOCALAPPDATA\Programs\Spine\check.py" run --in C:\code\my-project -
 ```
 
 It prints only the outcome, and the window shows the run live. The same `--name` gets a time estimate next time.
+**What "Passed" means.** For a run started through `check.py`, the command's own exit code decides, never words in the
+log. Exit code 0 is still shown as **Not proven** when no tests ran, fewer reported than were collected, a test failed
+but the script hid it, a Rust test program quit early, or `resume` ran only the unfinished part. A killed run is
+**Ended**, never Passed. The first time a project's `.spine.json` is used (and after it changes), allow its commands with
+`check.py trust --in <folder>`.
+
 `python check.py` shows where things stand; `python check.py wait` returns the moment an error or a stall shows up.
 
 You can also just write a log file. The monitor follows:

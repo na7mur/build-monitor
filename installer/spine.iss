@@ -1,6 +1,6 @@
 ; Spine. Copyright (c) 2026 Red CodeK, part of Spine. All rights reserved.
 ; Proprietary: no copying, redistribution, derivative works or AI training without written permission. See LICENSE.
-#define Version "0.6.0"
+#define Version "0.6.1"
 #define Brand "Red CodeK"
 
 [Setup]
@@ -49,6 +49,7 @@ ButtonInstall=&Install
 Source: "..\target\release\spine.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\check.py"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\export_chat.py"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\slowness.py"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\update.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion

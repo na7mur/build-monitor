@@ -155,13 +155,18 @@ fn tidy(data: &Path) {
                     .iter()
                     .position(|&b| b == b'\n')
                     .map_or(half, |i| half + i + 1);
-                let _ = std::fs::write(&path, &bytes[start..]);
+                // Swapped in whole, so a reader never sees half a file.
+                let spare = path.with_extension("trim");
+                if std::fs::write(&spare, &bytes[start..]).is_ok() {
+                    let _ = std::fs::rename(&spare, &path);
+                }
             }
         }
     }
     for (folder, ending, keep) in [
         ("runs", ".log", 40),
         ("runs", ".err", 40),
+        ("runs", ".done", 40),
         ("errors", ".txt", 40),
     ] {
         let mut list = files(&data.join(folder), ending);
@@ -425,7 +430,12 @@ impl Monitor {
                 any = true;
             }
             if was == RunState::Running && state != RunState::Running {
-                self.finish(&key, !first);
+                // A short run can end before the first look: it still counts, if it ended just now.
+                let fresh = self
+                    .runs
+                    .get(&key)
+                    .is_some_and(|r| r.receipted && now() - r.last_output < 180.0);
+                self.finish(&key, !first || fresh);
                 self.keep(&key);
                 any = true;
             }
@@ -536,17 +546,24 @@ impl Monitor {
             let silent = at - run.last_output;
             // Over: nothing is running, or the log has been quiet for half an hour.
             let over = (tree.is_empty() && silent > 120.0) || silent > 1800.0;
-            if run.state != RunState::Running || !over {
+            // A wrapped run ends with its receipt; without one only the death of the wrapper ends it.
+            let alive = run.wrapper != 0
+                && monitor_core::win::Process::query(run.wrapper).is_some_and(|p| p.alive());
+            let held =
+                run.receipted && (silent < 5.0 || alive || (run.wrapper == 0 && silent < 1800.0));
+            let over = if run.receipted { !held } else { over };
+            // A receipt on disk is read on the next look; it must not be pre-empted here.
+            if run.state != RunState::Running
+                || !over
+                || (run.receipted && run.path.with_extension("done").exists())
+            {
                 continue;
             }
             let summary = run.summary[run.summary.len().saturating_sub(2)..].join(" ");
             let mut report = None;
-            if !run.is_build && !summary.is_empty() {
-                run.state = if summary.contains("failed") {
-                    RunState::Stopped
-                } else {
-                    RunState::Passed
-                };
+            // A wrapped run without its receipt was killed or crashed: never a pass, whatever it printed.
+            if !run.receipted && !run.is_build && !summary.is_empty() {
+                run.state = run.verdict_from_log();
             } else {
                 run.state = RunState::Ended;
                 if !run.quiet && silent < 900.0 {
@@ -625,7 +642,7 @@ impl Monitor {
                     )
                 } else if rebuilding {
                     (
-                        "Rust is rebuilding from scratch (cache miss)".into(),
+                        "many crates are being compiled again".into(),
                         "Normal after a toolchain or dependency change.".into(),
                     )
                 } else if sample.tree_cores < 0.5 && sample.tree_io_kb > 500 {
@@ -650,9 +667,9 @@ impl Monitor {
             }
         }
         let big = tree.iter().max_by_key(|p| p.mb);
-        if let Some(big) =
-            big.filter(|b| b.mb > 6000 || (sample.memory > 93 && sample.tree_mb > 3000))
-        {
+        if let Some(big) = big.filter(|b| {
+            (b.mb > 6000 && sample.memory > 80) || (sample.memory > 93 && sample.tree_mb > 3000)
+        }) {
             let text = format!(
                 "Memory is running out: {} uses {} MB (PC memory {}% full).",
                 big.what, big.mb, sample.memory

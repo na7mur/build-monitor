@@ -319,22 +319,10 @@ impl Mcp {
             .unwrap_or("");
         let mut out = json!({"step": found["step"], "kind": found["category"], "why": why, "next": found["next"],
                              "lines": digest(&texts(&found["lines"]))});
-        let key = signature(why);
-        let mut known = self.fixes();
-        if let Some(fix) = known.get(&key).and_then(|e| e["fix"].as_str()) {
+        // Looking at a failure changes nothing on disk.
+        let known = self.fixes();
+        if let Some(fix) = known.get(&signature(why)).and_then(|e| e["fix"].as_str()) {
             out["known_fix"] = json!(fix);
-        } else if found["severity"] == "error" && !why.is_empty() {
-            let times = known
-                .get(&key)
-                .and_then(|e| e["times"].as_u64())
-                .unwrap_or(0)
-                + 1;
-            known.insert(
-                key.clone(),
-                json!({"reason": cut(why, 300), "times": times}),
-            );
-            self.save_fixes(&known);
-            let _ = std::fs::write(self.data.join("last-failure.txt"), key);
         }
         out
     }
@@ -442,7 +430,14 @@ impl Mcp {
             if newest["id"] != latest["id"] {
                 return woke("error", self.failure(&newest));
             }
-            if running.difference(&new_running).next().is_some() {
+            let finished = self
+                .get("/runs")
+                .and_then(|r| r.as_array().cloned())
+                .unwrap_or_default();
+            if finished.iter().any(|r| {
+                r["state"] != "running" && r["id"].as_str().is_some_and(|i| running.contains(i))
+            }) {
+                let _ = &new_running;
                 return woke("run ended", self.build_status());
             }
             if new_stalls.difference(&stalls).next().is_some() {
@@ -524,17 +519,22 @@ impl Mcp {
             "watch_log" => self.watch_log(text("path")),
             "remember_fix" => {
                 let note = text("note").trim();
-                let key =
-                    std::fs::read_to_string(self.data.join("last-failure.txt")).unwrap_or_default();
+                let latest = self
+                    .get("/errors/latest")
+                    .map(|v| v["error"]["reason"].clone())
+                    .unwrap_or_default();
+                let why = latest.as_str().unwrap_or("");
                 let mut known = self.fixes();
-                let saved = !note.is_empty()
-                    && known.get_mut(&key).is_some_and(|e| {
-                        e["fix"] = json!(cut(note, 500));
-                        true
-                    })
-                    && self.save_fixes(&known);
+                let saved = !note.is_empty() && !why.is_empty() && {
+                    let entry = known
+                        .entry(signature(why))
+                        .or_insert_with(|| json!({"reason": cut(why, 300), "times": 1}));
+                    entry["fix"] = json!(cut(note, 500));
+                    self.save_fixes(&known)
+                };
                 json!({"saved": saved})
             }
+            "slowness_log" => self.slowness(text("run")),
             "resume_plan" => {
                 let saved: Map<String, Value> = read_text(&self.data.join("checkpoints.json"))
                     .and_then(|t| serde_json::from_str(&t).ok())
@@ -570,6 +570,54 @@ impl Mcp {
             .unwrap_or_default()
     }
 
+    /// The newest slowness report, or one run's.  Only its fixed fields are passed on: numbers, set words and ids.
+    fn slowness(&self, run: &str) -> Value {
+        let id = |s: &str| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit());
+        let name = if id(run) { run } else { "latest" };
+        let file = self.data.join("slowness").join(format!("{name}.json"));
+        let v: Value = read_text(&file)
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+        if v["v"] != 1 {
+            return json!({"error": "No report yet. Run the build through check.py."});
+        }
+        let number = |x: &Value| x.as_i64().map_or(Value::Null, |n| json!(n));
+        let word = |x: &Value, allowed: &[&str]| {
+            x.as_str()
+                .filter(|w| allowed.contains(w))
+                .map_or(Value::Null, |w| json!(w))
+        };
+        let ident = |x: &Value| {
+            x.as_str()
+                .filter(|s| id(s))
+                .map_or(Value::Null, |s| json!(s))
+        };
+        let top: Vec<Value> = v["top"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(3)
+            .map(|s| {
+                json!({"id": ident(&s["id"]), "signal": word(&s["signal"], &["wall", "stage", "test", "cargo", "io"]),
+                       "ms": number(&s["ms"]), "median_ms": number(&s["median_ms"]), "excess_ms": number(&s["excess_ms"]),
+                       "n": number(&s["n"]),
+                       "next": word(&s["next"], &["compare_inputs", "inspect_stage", "profile_test", "compare_rebuilds", "measure_io"])})
+            })
+            .collect();
+        let check = &v["verify"];
+        let verify = if check.is_object() {
+            json!({"of": ident(&check["of"]), "result": word(&check["result"], &["better", "worse", "inconclusive", "unconfirmed"]),
+                   "wall_saved_ms": number(&check["wall_saved_ms"]), "target_saved_ms": number(&check["target_saved_ms"])})
+        } else {
+            Value::Null
+        };
+        json!({"run": ident(&v["run"]), "exit": number(&v["exit"]), "ms": number(&v["ms"]),
+               "baseline_ms": number(&v["baseline_ms"]), "n": number(&v["n"]),
+               "status": word(&v["status"], &["slow", "usual", "unknown"]), "crates": number(&v["crates"]),
+               "crates_usual": number(&v["crates_usual"]), "top": top, "verify": verify,
+               "names": "check.py resolve <run> shows the names, on this PC only."})
+    }
+
     /// Adds one log file to what Spine follows: only Spine's own list is changed.
     fn watch_log(&self, path: &str) -> Value {
         let full = std::path::absolute(path).unwrap_or_default();
@@ -578,7 +626,10 @@ impl Mcp {
                 .iter()
                 .any(|k| e.eq_ignore_ascii_case(k))
         });
-        if path.is_empty() || !ok {
+        // No network or device paths, and nothing that could add a second line to the list.
+        let text = full.to_string_lossy();
+        let local = text.as_bytes().get(1) == Some(&b':') && !path.chars().any(char::is_control);
+        if path.is_empty() || !ok || !local {
             return json!({"watching": false, "why": "Give the path of a .log, .err or .out file the build writes to."});
         }
         let full = full.to_string_lossy().into_owned();
@@ -639,7 +690,9 @@ type Tool = (
     bool,
 );
 
-const TOOLS: [Tool; 11] = [
+const TOOLS: [Tool; 12] = [
+    ("slowness_log", "Where and why the last wrapped run was slow, compared with earlier runs of the same command.",
+     Some(("run", "string", "A run id from check.py; empty for the latest.")), true),
     (
         "resume_plan",
         "Runs that failed or were cut off, and what resuming would still have to do.",

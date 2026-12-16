@@ -80,6 +80,7 @@ extern "system" {
     fn Process32FirstW(snap: HANDLE, entry: *mut PROCESSENTRY32W) -> i32;
     fn Process32NextW(snap: HANDLE, entry: *mut PROCESSENTRY32W) -> i32;
     fn OpenProcess(access: u32, inherit: i32, pid: u32) -> HANDLE;
+    fn GetExitCodeProcess(process: *mut std::ffi::c_void, code: *mut u32) -> i32;
     fn CloseHandle(handle: HANDLE) -> i32;
     fn GetProcessTimes(
         h: HANDLE,
@@ -236,6 +237,13 @@ impl Process {
         // SAFETY: no pointers. 0x1000 = query limited information.
         let h = unsafe { OpenProcess(0x1000, 0, pid) };
         (!h.is_null()).then(|| Self(h))
+    }
+
+    /// Still running.  A process that has ended can still be opened while someone holds a handle to it.
+    pub fn alive(&self) -> bool {
+        let mut code = 0u32;
+        // SAFETY: the handle is open for as long as self, and code is live.
+        unsafe { GetExitCodeProcess(self.0 as _, &mut code) != 0 && code == 259 }
     }
 
     /// Only what trimming needs: set quota and query.

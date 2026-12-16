@@ -140,6 +140,13 @@ fn desktop(app: &Path, remove: bool) -> bool {
     ok
 }
 
+/// Made by Spine: its skill or plugin file carries the maker's notice.
+fn ours(folder: &Path) -> bool {
+    ["SKILL.md", ".claude-plugin/plugin.json"]
+        .iter()
+        .any(|f| std::fs::read_to_string(folder.join(f)).is_ok_and(|t| t.contains("Red CodeK")))
+}
+
 /// `app` is Spine's install folder.  Returns false when something could not be done.
 pub fn connect(app: &Path, remove: bool) -> bool {
     let marker = app.join("connected.txt");
@@ -161,6 +168,10 @@ pub fn connect(app: &Path, remove: bool) -> bool {
     let mut ok = true;
     for (name, source) in PARTS {
         let to = skills.join(name);
+        if to.exists() && !ours(&to) {
+            ok = false; // a folder of that name that Spine did not make is left alone
+            continue;
+        }
         let _ = std::fs::remove_dir_all(&to);
         if !remove {
             ok &= copy_folder(&app.join(source), &to).is_ok();

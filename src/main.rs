@@ -126,14 +126,28 @@ fn serve(mut stream: TcpStream, shared: &Shared, port: u16, started: f64) -> std
     let mut request = String::new();
     reader.read_line(&mut request)?;
     let (mut host, mut marked) = (String::new(), false);
+    let (mut hosts, mut complete, mut foreign) = (0, false, false);
     loop {
         let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 || line.trim().is_empty() {
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        if line.trim().is_empty() {
+            complete = true;
             break;
         }
         if let Some((name, value)) = line.split_once(':') {
             match name.to_ascii_lowercase().as_str() {
-                "host" => host = value.trim().to_string(),
+                "host" => {
+                    hosts += 1;
+                    host = value.trim().to_string();
+                }
+                // A browser names the page asking; only our own page may.
+                "origin" => {
+                    let origin = value.trim();
+                    foreign |= origin != format!("http://127.0.0.1:{port}")
+                        && origin != format!("http://localhost:{port}");
+                }
                 "x-monitor" => marked = !value.trim().is_empty(),
                 _ => {}
             }
@@ -143,7 +157,7 @@ fn serve(mut stream: TcpStream, shared: &Shared, port: u16, started: f64) -> std
     let (method, target) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
     // Only this PC, by this name: stops another website from reading the API through DNS tricks.
     let ours = host == format!("127.0.0.1:{port}") || host == format!("localhost:{port}");
-    if !ours || (method == "POST" && !marked) {
+    if !complete || hosts != 1 || foreign || !ours || (method == "POST" && !marked) {
         return reply(&mut stream, "403 Forbidden", "text/plain", b"no");
     }
     let (path, query) = target.split_once('?').unwrap_or((target, ""));

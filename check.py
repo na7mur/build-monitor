@@ -8,6 +8,8 @@
                                       run a test or check so the monitor watches it, then print only what matters
   python check.py affected [--in DIR]  run only what the changed files need (.spine.json rules, or pytest by name)
   python check.py resume [--in DIR]    continue the last failed or cut-off run: only what is unfinished
+  python check.py trust [--in DIR]     allow the commands in this project's .spine.json (again after it changes)
+  python check.py resolve RUNID        names behind a slowness report's ids
   python check.py fixed "NOTE"         remember what fixed the last failure; shown when it comes back
 Exit code: 0 fine, 1 an error or a stopped run, 2 nothing new before the time ran out.
 """
@@ -18,12 +20,15 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
 import time
 import urllib.request
 from pathlib import Path
+
+import slowness
 
 HERE = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("SPINE_DATA") or Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Spine")
@@ -37,9 +42,18 @@ def port() -> int:
         return 8765
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+# The monitor is on this PC: never through a proxy, never following somewhere else.
+LOCAL = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+
+
 def ask(path: str):
-    with urllib.request.urlopen(f"http://127.0.0.1:{port()}{path}", timeout=10) as reply:
-        return json.load(reply)
+    with LOCAL.open(f"http://127.0.0.1:{port()}{path}", timeout=10) as reply:
+        return json.loads(reply.read(4_000_000))
 
 
 def running() -> bool:
@@ -121,7 +135,7 @@ def wait(minutes: float) -> int:
             return 1
         if stalls - first[1] or done:
             print(short(ask("/view?run=" + next(iter(done), ""))))
-            return 1 if "stopped" in done.values() else 0
+            return 1 if {"stopped", "unsure", "ended"} & set(done.values()) else 0
     print("Nothing new.\n" + short(ask("/view")))
     return 2
 
@@ -224,6 +238,30 @@ def plan(folder: str) -> dict:
     return {"commands": list(dict.fromkeys(commands)), "not_covered": uncovered[:20]}
 
 
+def rules_digest(folder: str) -> str:
+    try:
+        return hashlib.sha256((Path(folder).resolve() / ".spine.json").read_bytes()).hexdigest()
+    except OSError:
+        return ""
+
+
+def trusted(folder: str) -> bool:
+    """A project's .spine.json holds shell commands: they run only after someone here has said yes to this version."""
+    digest_now = rules_digest(folder)
+    if not digest_now:
+        return True                                 # no rules file: only Spine's own pytest commands
+    saved = slowness.load(DATA / "trusted.json", {})
+    return saved.get(str(Path(folder).resolve())) == digest_now
+
+
+def trust(folder: str) -> int:
+    saved = slowness.load(DATA / "trusted.json", {})
+    saved[str(Path(folder).resolve())] = rules_digest(folder)
+    slowness.save(DATA / "trusted.json", saved)
+    print("Trusted this .spine.json. A change to it needs trusting again.")
+    return 0
+
+
 def run_affected(folder: str) -> int:
     todo = plan(folder)
     if todo["not_covered"] and not todo["commands"]:
@@ -232,6 +270,11 @@ def run_affected(folder: str) -> int:
     if not todo["commands"]:
         print("Nothing changed.")
         return 0
+    if not trusted(folder):
+        print("These commands come from .spine.json, which has not been trusted here:")
+        print("\n".join("  " + command for command in todo["commands"]))
+        print("If they are what you expect: check.py trust --in <folder>")
+        return 2
     if todo["not_covered"]:
         print("Not covered by these runs: " + ", ".join(todo["not_covered"]))
     for command in todo["commands"]:
@@ -240,6 +283,9 @@ def run_affected(folder: str) -> int:
         code = run_watched(folder, command, "affected")
         if code:
             return code
+    if todo["not_covered"]:
+        print("Incomplete: run the full check, some changed files are not covered.")
+        return 2                                    # passing part of it is not passing
     return 0
 
 
@@ -334,14 +380,88 @@ def resume(folder: str, name: str = "", dry: bool = False) -> int:
         print(f"{len(entry['failed'])} failed test(s) first. Run the whole check once before calling it done.")
     if dry:
         return 0
-    return run_watched(here, command, entry.get("name", ""), done, key)
+    partial = "Only the unfinished part ran. Run the whole check once." if done or command != entry["command"] else ""
+    return run_watched(here, command, entry.get("name", ""), done, key, partial=partial)
+
+
+def tail(path: Path, lines: int = 12) -> list[str]:
+    """The end of a log, however big it is."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(max(0, f.seek(0, os.SEEK_END) - 65536))
+            return f.read().decode("utf-8", "replace").splitlines()[-lines:]
+    except OSError:
+        return []
+
+
+TEST_TOOLS = {"pytest": r"\bpytest\b", "cargo": r"\bcargo(?:\.exe)?\b.*\btest\b", "unittest": r"\bunittest\b"}
+LISTING = r"(?:^|\s)(?:--collect-only|--co|--no-run|--list|--help|--version|-h)(?:\s|$)"
+PYTEST_END = re.compile(r"^(?:=+ )?((?:\d+ [a-z ]+?(?:, )?)+|no tests ran) in [\d.]+s(?: \([^)]*\))?(?: =+)?$")
+
+
+def doubt(log: Path, command: str) -> str:
+    """Why an exit code of 0 does not prove the tests passed; empty when nothing speaks against it."""
+    collected = results = deselected = summaries = cargo_started = cargo_total = cargo_ended = unit_total = unit_ends = 0
+    from_collect = failed = False
+    for path in (log, log.with_suffix(".err")):
+        try:
+            with open(path, "rb") as f:
+                for raw in f:
+                    line = re.sub(r"\x1b\[[0-9;]*m", "", raw.decode("utf-8", "replace")).strip()
+                    if found := re.match(r"collected (\d+) items?", line):
+                        collected += int(found[1])
+                        from_collect = True
+                    elif found := re.match(r"\d+ workers? \[(\d+) items?\]", line):
+                        collected += int(found[1])
+                    elif found := PYTEST_END.match(line):
+                        summaries += 1
+                        for number, word in re.findall(r"(\d+) ([a-z ]+)", found[1]):
+                            word = word.strip()
+                            if word in ("passed", "failed", "error", "errors", "skipped", "xfailed", "xpassed"):
+                                results += int(number)
+                                failed |= word in ("failed", "error", "errors")
+                            elif word == "deselected":
+                                deselected += int(number)
+                    elif found := re.match(r"running (\d+) tests?$", line):
+                        cargo_started += 1
+                        cargo_total += int(found[1])
+                    elif line.startswith("test result: "):
+                        cargo_ended += 1
+                        failed |= line.startswith("test result: FAILED")
+                    elif found := re.match(r"Ran (\d+) tests? in ", line):
+                        unit_ends += 1
+                        unit_total += int(found[1])
+                    elif unit_ends and line.startswith("FAILED ("):
+                        failed = True
+        except OSError as problem:
+            if path != log and isinstance(problem, FileNotFoundError):
+                continue                            # a log with no separate error stream
+            return "The log could not be read back, so the result is not proven."
+    if failed:
+        return "Tests failed, but the command still reported success."
+    if collected and results + (deselected if from_collect else 0) < collected:
+        return f"{collected} tests were collected but only {results} reported a result."
+    if cargo_started > cargo_ended:
+        return "A Rust test program stopped before giving its result."
+    if re.search(LISTING, command):
+        return ""                                   # asked to list or build, not to run
+    seen = {"pytest": summaries, "cargo": cargo_ended, "unittest": unit_ends}
+    missing = [name for name, pattern in TEST_TOOLS.items() if re.search(pattern, command) and not seen[name]]
+    if missing:
+        return f"A {missing[0]} run ended without its result line."
+    ran = results + cargo_total + unit_total
+    if not ran and (summaries or cargo_started or unit_ends):
+        return "No tests ran."
+    return ""
 
 
 def run_watched(folder: str, command: list[str] | str, name: str = "", done: list[str] | None = None,
-                key: str = "") -> int:
+                key: str = "", profile: str = "", verify: str = "",
+                partial: str = "") -> int:
     """The command's output goes to a log the monitor follows; the caller only gets the outcome."""
     (DATA / "runs").mkdir(parents=True, exist_ok=True)
-    log = DATA / "runs" / f"check-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}.log"
+    run_id = secrets.token_hex(8)
+    log = DATA / "runs" / f"check-{time.strftime('%Y%m%d-%H%M%S')}-{run_id}.log"
     # The name ties this run to earlier ones like it, so the window can say how long is left.
     name = name or " ".join([Path(command[0]).stem] + [a for a in command[1:] if a != "-m"])
     here = str(Path(folder).resolve())
@@ -353,9 +473,11 @@ def run_watched(folder: str, command: list[str] | str, name: str = "", done: lis
     if original:                                    # keep the full command, not the narrowed one
         entry["command"] = original
     save_checkpoint(key, entry)
-    with open(log, "wb") as out, open(log.with_suffix(".err"), "wb") as err:
-        out.write(f"[check] run: {name[:60]}\n".encode())
+    with open(log, "xb") as out, open(log.with_suffix(".err"), "wb") as err:
+        # With a receipt promised, nothing the command prints can end the run early: only its real exit does.
+        out.write(f"[check] run: {name[:60]}\n[check] pid {os.getpid()}\n[check] receipt\n".encode())
         out.flush()
+        started = time.monotonic()
         # shutil.which finds npm.cmd and friends, which Windows will not start by their bare name.
         shell = isinstance(command, str)            # a command line from the project's own rules
         args = command if shell else [shutil.which(command[0]) or command[0], *command[1:]]
@@ -363,17 +485,29 @@ def run_watched(folder: str, command: list[str] | str, name: str = "", done: lis
                                  env=dict(os.environ, PYTHONUNBUFFERED="1", SPINE_DONE=";".join(done or [])))
         print(f"watching: {log}", flush=True)
         code = child.wait()
+    took = int((time.monotonic() - started) * 1000)
+    # Written whole or not at all, after the child has ended, with how much each stream holds.
+    shown = command if isinstance(command, str) else subprocess.list2cmdline(command)
+    unproven = "" if code else (partial or doubt(log, shown))
+    slowness.save(log.with_suffix(".done"), {"exit": code, "out": log.stat().st_size,
+                                              "err": log.with_suffix(".err").stat().st_size, "ms": took,
+                                              "doubt": unproven})
     with open(log, "ab") as out:
         out.write(f"\n[check] exit {code}\n".encode())
     steps, failures = reached(log)
     # The state is taken again: a build may write files, and what was built is what counts.
-    entry.update(done=list(dict.fromkeys((done or []) + steps)), failed=failures, exit=code, state=tree_state(here))
+    # An unproven run is not a passed one, and none of its steps count as done.
+    entry.update(done=[] if unproven else list(dict.fromkeys((done or []) + steps)), failed=failures,
+                 exit=code or (2 if unproven else 0), state=tree_state(here))
     save_checkpoint(key, entry)
     if code and (entry["done"] or failures):
         print("saved: `check.py resume` continues from here")
+    slow = slowness.report(DATA, run_id, slowness.opaque(here, str(entry["command"]), profile), log, took, code or (2 if unproven else 0), verify)
     seen = from_monitor(log.name) or {}
     failed = seen.get("tests", {}).get("failed", 0)
     print(f"exit {code}" + (f", {failed} test(s) failed" if failed else ""))
+    if unproven:
+        print(f"NOT A PASS: {unproven}")
     for line in seen.get("details", {}).get("summaries", [])[-3:]:
         print(line)
     told = seen.get("diagnosis")
@@ -384,8 +518,11 @@ def run_watched(folder: str, command: list[str] | str, name: str = "", done: lis
             print(f"SEEN BEFORE. What fixed it: {fix}")
     elif code:                                     # the monitor could not say: the end of each stream
         for path in (log, log.with_suffix(".err")):
-            print("\n".join(path.read_text("utf-8", "replace").splitlines()[-12:]))
-    return 1 if code else 0
+            print("\n".join(tail(path)))
+    said = slowness.line(slow, slowness.load(DATA / "slowness" / "names.json", {}))
+    if said:
+        print(said)
+    return 1 if code else 2 if unproven else 0
 
 
 def main(argv: list[str]) -> int:
@@ -393,6 +530,15 @@ def main(argv: list[str]) -> int:
         sys.stdout.reconfigure(errors="replace")
     if argv[:1] == ["fixed"] and len(argv) > 1:
         print("Noted." if remember_fix(" ".join(argv[1:])) else "No recent failure to attach that to.")
+        return 0
+    if argv[:1] == ["trust"]:
+        return trust(argv[argv.index("--in") + 1] if "--in" in argv else os.getcwd())
+    if argv[:1] == ["resolve"] and len(argv) > 1 and re.fullmatch(r"[0-9a-f]{16}", argv[1]):
+        found = slowness.load(DATA / "slowness" / f"{argv[1]}.json", {})
+        names = slowness.load(DATA / "slowness" / "names.json", {})
+        for n, s in enumerate(found.get("top", []), 1):
+            print(f"{n}. {s['signal']} {names.get(s['id'], '')}: {s['ms'] / 1000:.1f}s, usually {s['median_ms'] / 1000:.1f}s")
+        print("" if found.get("top") else "Nothing was slower than usual.")
         return 0
     ensure_running()
     if argv[:1] == ["resume"]:
@@ -407,13 +553,15 @@ def main(argv: list[str]) -> int:
         cut = argv.index("--")
         folder = argv[argv.index("--in") + 1] if "--in" in argv[:cut] else os.getcwd()
         name = argv[argv.index("--name") + 1] if "--name" in argv[:cut] else ""
-        return run_watched(folder, argv[cut + 1:], name)
+        profile = argv[argv.index("--profile") + 1] if "--profile" in argv[:cut] else ""
+        verify = argv[argv.index("--verify") + 1] if "--verify" in argv[:cut] else ""
+        return run_watched(folder, argv[cut + 1:], name, profile=profile, verify=verify)
     if argv:
         print(__doc__)
         return 2
     view = ask("/view")
     print(short(view))
-    return 1 if (view.get("run") or {}).get("state") == "stopped" else 0
+    return 1 if (view.get("run") or {}).get("state") in ("stopped", "unsure", "ended") else 0
 
 
 if __name__ == "__main__":

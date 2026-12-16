@@ -23,6 +23,13 @@ jobs:
           if ($LASTEXITCODE) { exit 1 }
           cargo build --release --locked
           if ($LASTEXITCODE) { exit 1 }
+          python -m pip install -q pytest pytest-xdist
+          if ($LASTEXITCODE) { exit 1 }
+          python -m unittest -q test_spine
+          if ($LASTEXITCODE) { exit 1 }
+          # Nothing is released unless every way of reporting a false pass is still closed.
+          python tools\no_false_pass.py
+          if ($LASTEXITCODE) { exit 1 }
       - name: Make the installer and the zip
         shell: pwsh
         run: |
@@ -32,7 +39,7 @@ jobs:
           & $iscc /Q installer\spine.iss
           if ($LASTEXITCODE) { exit 1 }
           New-Item -ItemType Directory out\spine | Out-Null
-          Copy-Item target\release\spine.exe, check.py, export_chat.py, update.ps1, README.md, LICENSE, THIRD-PARTY.md out\spine
+          Copy-Item target\release\spine.exe, check.py, slowness.py, export_chat.py, update.ps1, README.md, LICENSE, THIRD-PARTY.md out\spine
           Copy-Item examples, skill, mod out\spine -Recurse
           Compress-Archive out\spine out\spine-windows.zip
       - name: Publish the release

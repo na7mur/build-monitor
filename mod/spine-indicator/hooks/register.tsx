@@ -111,8 +111,8 @@ export const register: Register = on => {
         title = 'Building'
         detail = run.no_estimate ? run.step : `${run.step} · ${span(run.left)} left`
       } else if (run) {
-        tone = run.state === 'passed' ? 'success' : run.state === 'stopped' ? 'error' : 'inactive'
-        title = run.state === 'passed' ? 'Passed' : run.state === 'stopped' ? 'Failed' : 'Ended'
+        tone = run.state === 'passed' ? 'success' : run.state === 'stopped' ? 'error' : run.state === 'unsure' ? 'warning' : 'inactive'
+        title = run.state === 'passed' ? 'Passed' : run.state === 'stopped' ? 'Failed' : run.state === 'unsure' ? 'Not proven' : 'Ended'
         detail = `${run.state === 'stopped' ? `at ${run.step} · ` : ''}${span(run.elapsed)} · ${clock(run.started)}`
       }
       // Claude's job is the headline unless a build is running right now.

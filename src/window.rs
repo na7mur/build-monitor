@@ -532,6 +532,7 @@ fn main_page(c: &Canvas, s: &State) {
         _ if !s.online => (gdi::DIM, "Not running"),
         "running" => (gdi::BLUE, "Building"),
         "passed" => (gdi::GREEN, "Passed"),
+        "unsure" => (gdi::AMBER, "Not proven"),
         "stopped" => (gdi::RED, "Failed"),
         "ended" => (gdi::AMBER, "Ended"),
         _ => (gdi::DIM, "Idle"),

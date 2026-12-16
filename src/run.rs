@@ -54,6 +54,67 @@ mod tests {
     }
 
     #[test]
+    fn words_inside_a_wrapped_run_do_not_end_it() {
+        let run = fed(&[
+            "[check] run: t",
+            "[check] receipt",
+            "Done: inner",
+            "[check] exit 0",
+            "FullyQualifiedErrorId",
+        ]);
+        assert_eq!(run.state, State::Running);
+    }
+
+    #[test]
+    fn a_log_is_a_pass_only_when_it_ends_clean() {
+        assert_eq!(
+            fed(&["5 passed in 1.00s"]).verdict_from_log(),
+            State::Passed
+        );
+        assert_eq!(
+            fed(&["2 passed, 1 error in 1.00s"]).verdict_from_log(),
+            State::Stopped
+        );
+        assert_eq!(
+            fed(&["5 passed in 1.00s", "starting the next thing"]).verdict_from_log(),
+            State::Ended
+        );
+    }
+
+    #[test]
+    fn done_after_a_failed_test_is_not_a_pass() {
+        assert_eq!(
+            fed(&["FAILED tests/a.py::t - boom", "Done: all good"]).state,
+            State::Unsure
+        );
+    }
+
+    #[test]
+    fn the_wrappers_log_name_alone_promises_a_receipt() {
+        let run = Run::new(
+            Path::new("check-20261216-010203-0123456789abcdef.log"),
+            Some(1.0),
+        );
+        assert!(run.receipted);
+    }
+
+    #[test]
+    fn a_utf16_log_reads_as_lines() {
+        let path = std::env::temp_dir().join(format!("spine-utf16-{}.log", std::process::id()));
+        let bytes: Vec<u8> = "\u{feff}one \u{4e2d}\r\ntwo\r\nhalf"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert!(std::fs::write(&path, bytes).is_ok());
+        let mut tail = Tail::new(path.clone());
+        assert_eq!(
+            tail.read(),
+            vec!["one \u{4e2d}".to_string(), "two".to_string()]
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn a_run_without_steps_still_shows_activity() {
         let run = fed(&[
             "[check] run: search",
@@ -79,6 +140,8 @@ pub enum State {
     Passed,
     Stopped,
     Ended,
+    /// Exit code 0, but something says the tests did not all pass or run.
+    Unsure,
 }
 
 impl State {
@@ -88,6 +151,7 @@ impl State {
             State::Passed => "passed",
             State::Stopped => "stopped",
             State::Ended => "ended",
+            State::Unsure => "unsure",
         }
     }
 }
@@ -110,6 +174,8 @@ pub struct Tail {
     pub path: PathBuf,
     pub offset: u64,
     partial: Vec<u8>,
+    /// The file starts with a UTF-16 mark: Some(true) for big endian.
+    wide: Option<bool>,
 }
 
 fn decode(raw: &[u8]) -> String {
@@ -125,6 +191,7 @@ impl Tail {
             path,
             offset: 0,
             partial: Vec::new(),
+            wide: None,
         }
     }
 
@@ -145,13 +212,53 @@ impl Tail {
             f.take(4_000_000).read_to_end(&mut data)
         });
         self.offset += got.unwrap_or(0) as u64;
-        let mut lines: Vec<&[u8]> = data.split(|&b| b == b'\n').collect();
-        self.partial = lines.pop().unwrap_or_default().to_vec();
-        // A "line" with no end in sight (a binary file, a runaway progress bar) must not grow for ever.
-        if self.partial.len() > 1_000_000 {
-            self.partial.clear();
+        if self.offset == data.len() as u64 && data.len() >= 2 {
+            self.wide = match data[..2] {
+                [0xFF, 0xFE] => Some(false),
+                [0xFE, 0xFF] => Some(true),
+                _ => None,
+            };
         }
-        lines.into_iter().map(decode).collect()
+        let Some(big) = self.wide else {
+            let mut lines: Vec<&[u8]> = data.split(|&b| b == b'\n').collect();
+            self.partial = lines.pop().unwrap_or_default().to_vec();
+            // A "line" with no end in sight (a binary file, a runaway progress bar) must not grow for ever.
+            if self.partial.len() > 1_000_000 {
+                self.partial.clear();
+            }
+            return lines.into_iter().map(decode).collect();
+        };
+        // Two bytes to a unit: split after the last whole line break and keep the rest for next time.
+        let unit = |p: &[u8]| {
+            if big {
+                u16::from_be_bytes([p[0], p[1]])
+            } else {
+                u16::from_le_bytes([p[0], p[1]])
+            }
+        };
+        let end = data
+            .chunks_exact(2)
+            .rposition(|p| unit(p) == 10)
+            .map_or(0, |i| (i + 1) * 2);
+        self.partial = data.split_off(end);
+        if self.partial.len() > 1_000_000 {
+            self.partial.truncate(self.partial.len() % 2);
+        }
+        let units: Vec<u16> = data.chunks_exact(2).map(unit).collect();
+        let text = String::from_utf16_lossy(&units);
+        text.split_terminator('\n')
+            .map(|l| {
+                l.trim_start_matches('\u{feff}')
+                    .trim_end_matches('\r')
+                    .to_string()
+            })
+            .collect()
+    }
+
+    /// The unfinished last line, when the writer has said it is done.
+    fn rest(&mut self) -> Option<String> {
+        let left = std::mem::take(&mut self.partial);
+        (!left.is_empty() && self.wide.is_none()).then(|| decode(&left))
     }
 }
 
@@ -222,6 +329,12 @@ pub struct Run {
     last_line: String,
     /// How many tests the runner said it would run.
     expected: usize,
+    /// The wrapper promised to write `<log>.done` when the command really ends.
+    pub receipted: bool,
+    /// The wrapper's process, so a killed one does not stay "running" for ever.
+    pub wrapper: u32,
+    /// Why a pass is not proven.
+    doubt: String,
 }
 
 impl Run {
@@ -288,6 +401,10 @@ impl Run {
             extra: vec![],
             last_line: String::new(),
             expected: 0,
+            // The wrapper's own log names promise a receipt, even to a monitor that starts watching late.
+            receipted: re!(r"^check-\d{8}-\d{6}-[0-9a-f]{16}$").is_match(&stem),
+            wrapper: 0,
+            doubt: String::new(),
         }
     }
 
@@ -329,6 +446,10 @@ impl Run {
         if any || partial_changed {
             self.last_output = stamp;
         }
+        if self.receipted && self.state == State::Running && self.settle(h, now) {
+            self.backlog = false;
+            return true;
+        }
         self.backlog = false;
         if any && self.state == State::Stopped {
             let (why, next) = self.diagnose();
@@ -340,6 +461,47 @@ impl Run {
             }
         }
         any || partial_changed
+    }
+
+    /// Ends a wrapped run once its receipt is there and both streams have been read to the sizes it names.
+    fn settle(&mut self, h: &History, now: f64) -> bool {
+        let done: Value = std::fs::read(self.path.with_extension("done"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        let (Some(code), Some(out), Some(err)) = (
+            done["exit"].as_i64(),
+            done["out"].as_u64(),
+            done["err"].as_u64(),
+        ) else {
+            return false;
+        };
+        if self.out.offset < out || self.err.offset < err {
+            return false;
+        }
+        if let Some(line) = self.out.rest() {
+            self.feed(h, &line, false, now);
+        }
+        if let Some(line) = self.err.rest() {
+            self.feed(h, &line, true, now);
+        }
+        let took = done["ms"].as_u64().map_or(0.0, |ms| ms as f64 / 1000.0);
+        if let Some(task) = self.task.clone() {
+            self.set_time(&task, took);
+        }
+        self.doubt = cut(done["doubt"].as_str().unwrap_or(""), 200).to_string();
+        self.state = match code {
+            0 if self.doubt.is_empty() => State::Passed,
+            0 => State::Unsure,
+            _ => State::Stopped,
+        };
+        self.ended = Some(self.created + took);
+        if self.state != State::Passed {
+            let (why, next) = self.diagnose();
+            let lines = self.key_lines();
+            self.problem("stopped", "error", &why, &next, lines);
+        }
+        true
     }
 
     /// pytest -q leaves its dots on an open line, so an F shows there long before the line ends.
@@ -445,6 +607,16 @@ impl Run {
     }
 
     pub fn feed(&mut self, h: &History, line: &str, is_error: bool, now: f64) {
+        if line == "[check] receipt" && !is_error {
+            self.receipted = true;
+            return;
+        }
+        if let Some(pid) = line.strip_prefix("[check] pid ") {
+            if self.wrapper == 0 {
+                self.wrapper = pid.trim().parse().unwrap_or(0);
+            }
+            return;
+        }
         self.activity(line);
         if let Some(name) = line.strip_prefix("[check] run: ") {
             self.task = Some(cut(name.trim(), 60).replace('|', "/"));
@@ -519,6 +691,9 @@ impl Run {
             self.smoke += 1;
         }
         if re!(r"\d+ (passed|failed)\b.* in [\d.]+s|^test result: ").is_match(line) {
+            if self.summary.len() >= 50 {
+                self.summary.remove(0);
+            }
             self.summary.push(line.trim_matches(['=', ' ']).to_string());
         }
         if let Some(m) = re!(r"^SKIPPED \[\d+\] (.+)").captures(line) {
@@ -594,8 +769,13 @@ impl Run {
     }
 
     fn finish(&mut self, state: State, now: f64) {
-        if self.state == State::Running {
+        // A "Done:" or a stop word printed inside a wrapped run is just output: the receipt decides.
+        if self.state == State::Running && !self.receipted {
             self.state = state;
+            if state == State::Passed && self.tests_failed() > 0 {
+                self.state = State::Unsure;
+                self.doubt = "The log says done, but tests failed in it.".into();
+            }
             self.ended = Some(if self.backlog { self.last_output } else { now });
         }
     }
@@ -696,6 +876,24 @@ impl Run {
         }
     }
 
+    /// For a log nobody wraps: a pass only when its own last words are a clean test result.
+    pub fn verdict_from_log(&self) -> State {
+        let bad = self.tests_failed() > 0
+            || self
+                .summary
+                .iter()
+                .any(|s| re!(r"\b[1-9]\d* (failed|errors?)\b|FAILED").is_match(s));
+        let clean_end = self.summary.last().is_some_and(|s| {
+            re!(r"\b[1-9]\d* passed\b").is_match(s)
+                && self.last_line.trim_matches(['=', ' ']) == s.as_str()
+        });
+        match (bad, clean_end) {
+            (true, _) => State::Stopped,
+            (_, true) => State::Passed,
+            _ => State::Ended,
+        }
+    }
+
     pub fn key_lines(&self) -> Vec<String> {
         let table = re!(r"^Where the time went|^  [A-Za-z][\w ]+\s+(\d\d:)?\d\d:\d\d\s*$");
         let kept: Vec<&String> = self.context.iter().filter(|x| !table.is_match(x)).collect();
@@ -740,6 +938,12 @@ impl Run {
     }
 
     pub fn diagnose(&self) -> (String, String) {
+        if !self.doubt.is_empty() {
+            return (
+                self.doubt.clone(),
+                "Do not count this as a pass: run the whole check and read its result.".into(),
+            );
+        }
         let everything = self
             .errors
             .iter()
@@ -1049,11 +1253,12 @@ impl Run {
                 if let Value::Object(extra) = extra {
                     map.extend(extra);
                 }
-                // A command never run before has nothing to estimate from: say so rather than "100%".
-                if self
-                    .task
-                    .as_ref()
-                    .is_some_and(|t| h.usual(self.kind, t).is_none())
+                // Nothing to estimate from (a new command, or a step never timed): say so rather than guess.
+                if !o.unknown.is_empty()
+                    || self
+                        .task
+                        .as_ref()
+                        .is_some_and(|t| h.usual(self.kind, t).is_none())
                 {
                     map.insert("percent".into(), json!(self.test_percent()));
                     map.insert("no_estimate".into(), json!(true));
@@ -1131,7 +1336,7 @@ impl Run {
             &[]
         };
         extra.insert("guessed".into(), json!(guessed));
-        if self.state == State::Stopped {
+        if matches!(self.state, State::Stopped | State::Unsure) {
             let (why, next) = self.diagnose();
             extra.insert("diagnosis".into(), json!({"step": self.failed_step(), "why": why, "next": next, "lines": self.key_lines()}));
         }

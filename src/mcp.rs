@@ -1,0 +1,776 @@
+// Spine. Copyright (c) 2026 Red CodeK and na7mur. All rights reserved.
+// Proprietary: no copying, redistribution, derivative works or AI training without written permission. See LICENSE.
+
+//! `spine --mcp`: the connector AI tools talk to, over stdio.  It asks the running monitor on this PC, runs nothing,
+//! and writes only Spine's own watch list and fix notes.  The client may be someone else's service, so every answer
+//! has paths, file and test names, tokens, addresses, the user name and the user's hidden words taken out.
+
+// `re!` compiles each pattern once however often it is reached, so a loop costs nothing.
+#![allow(clippy::regex_creation_in_loops)]
+
+use monitor_core::history::read_text;
+use monitor_core::re;
+use monitor_core::text::{cut, now};
+use serde_json::{json, Map, Value};
+use std::collections::HashSet;
+use std::io::{BufRead, Read, Write};
+use std::net::TcpStream;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+const NO_WINDOW: u32 = 0x0800_0000;
+
+struct Mcp {
+    data: PathBuf,
+}
+
+// ---- hiding what must not leave -----------------------------------------------------------------------------------
+
+fn hide_words(data: &Path) -> Vec<String> {
+    read_text(&data.join("config.json"))
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v["hide_words"].as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|w| w.as_str())
+        .filter(|w| w.chars().count() > 2)
+        .map(str::to_string)
+        .collect()
+}
+
+fn scrub(text: &str, hidden: &[String]) -> String {
+    let secrets = re!(
+        r"(?i)gh[pousr]_\w{20,}|github_pat_\w{20,}|sk-[\w-]{16,}|AKIA[0-9A-Z]{16}|xox[abprs]-[\w-]{10,}|eyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]+"
+    );
+    let mut out = secrets.replace_all(text, "<secret>").into_owned();
+    out = re!(r"(?i)\b(token|key|password|secret)=\S+")
+        .replace_all(&out, "$1=<secret>")
+        .into_owned();
+    out = re!(r"(?i)\b(?:https?|wss?|ftp|file)://\S+")
+        .replace_all(&out, "<url>")
+        .into_owned();
+    out = re!(r"[\w.+-]+@[\w-]+\.[\w.]+")
+        .replace_all(&out, "<email>")
+        .into_owned();
+    // Windows, UNC and unix paths, also with doubled backslashes; spaces inside folder names are swallowed too.
+    out = re!(r#"(?:%\w+%|\b[A-Za-z]:|\\\\)[\\/]+[^"'<>|\r\n]*"#)
+        .replace_all(&out, "<path>")
+        .into_owned();
+    out = re!(r"(^|[^\w.])/(?:home|Users)/\S+")
+        .replace_all(&out, "${1}<path>")
+        .into_owned();
+    out = re!(r"(?:[\w.-]+[\\/]+)+[\w.-]+")
+        .replace_all(&out, "<path>")
+        .into_owned();
+    out = re!(r"(?i)\b[\w.-]+\.(?:py|rs|ps1|pyd|dll|exe|toml|json|iss|spec|md|log|txt|zip|ico|js|ts|tsx|cs|cpp|go|java)\b(?::\d+)*")
+        .replace_all(&out, "<file>")
+        .into_owned();
+    out = re!(r"\btest_\w+(?:\[[^\]]*\])?|\btests\.\w+")
+        .replace_all(&out, "<test>")
+        .into_owned();
+    for word in hidden {
+        if let Ok(pattern) = regex::Regex::new(&format!(r"(?i)\b\w*{}\w*", regex::escape(word))) {
+            out = pattern.replace_all(&out, "<name>").into_owned();
+        }
+    }
+    monitor_core::text::clean_names(&out)
+}
+
+/// Every string about to be returned, keys too.
+fn scrub_all(value: Value, hidden: &[String]) -> Value {
+    match value {
+        Value::String(s) => Value::String(scrub(&s, hidden)),
+        Value::Array(a) => Value::Array(a.into_iter().map(|v| scrub_all(v, hidden)).collect()),
+        Value::Object(o) => Value::Object(
+            o.into_iter()
+                .map(|(k, v)| (scrub(&k, hidden), scrub_all(v, hidden)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+fn texts(list: &Value) -> Vec<&str> {
+    list.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect()
+}
+
+/// The lines around an error without the source code that tracebacks and compilers quote, repeats removed (even when
+/// only numbers differ) and the size capped.
+fn digest(lines: &[&str]) -> Vec<String> {
+    let (mut out, mut seen, mut size) = (vec![], HashSet::new(), 0);
+    for line in lines {
+        if re!(r"^(\s{4,}|>\s|\s*\d*\s*\|)").is_match(line) {
+            continue;
+        }
+        let line = if re!(r"^E\s+assert\b").is_match(line) {
+            "E assert failed"
+        } else {
+            line.split(": [{").next().unwrap_or(line)
+        };
+        let key = re!(r"\d+|0x[0-9a-fA-F]+")
+            .replace_all(line.trim(), "#")
+            .into_owned();
+        if key.is_empty() || !seen.insert(key) {
+            continue;
+        }
+        let line = cut(line, 200);
+        size += line.len();
+        if size > 900 || out.len() >= 15 {
+            break;
+        }
+        out.push(line.to_string());
+    }
+    out
+}
+
+/// The same failure on another day or folder gives the same text: paths and numbers are dropped.  check.py does the
+/// same, so both share the fix notes.
+fn signature(reason: &str) -> String {
+    let lower = reason.to_lowercase();
+    let text = re!(r"(?:[a-z]:)?(?:[\w.-]*[\\/])+").replace_all(&lower, "");
+    let text = re!(r"0x[0-9a-f]+|\d+").replace_all(&text, "#");
+    cut(re!(r"\s+").replace_all(&text, " ").trim(), 200).to_string()
+}
+
+fn glob(pattern: &str) -> Option<regex::Regex> {
+    let body = regex::escape(pattern)
+        .replace(r"\*", ".*")
+        .replace(r"\?", ".");
+    regex::Regex::new(&format!("(?i)^{body}$")).ok()
+}
+
+/// Files under `folder` with this name, not too deep and not in the usual heaps.
+fn find(folder: &Path, name: &str, depth: usize, found: &mut Vec<PathBuf>) {
+    if depth > 5 || found.len() >= 5 {
+        return;
+    }
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let own = entry.file_name().to_string_lossy().into_owned();
+        if path.is_dir() {
+            if !own.starts_with('.')
+                && !["node_modules", "target", "dist", "build", "venv"].contains(&own.as_str())
+            {
+                find(&path, name, depth + 1, found);
+            }
+        } else if own.eq_ignore_ascii_case(name) {
+            found.push(path);
+        }
+    }
+}
+
+fn changed_files(folder: &Path) -> Result<Vec<String>, String> {
+    let git = |args: &[&str]| -> Result<Vec<String>, String> {
+        let done = Command::new("git")
+            .arg("-C")
+            .arg(folder)
+            .args(args)
+            .creation_flags(NO_WINDOW)
+            .output()
+            .map_err(|_| "affected_plan needs git.".to_string())?;
+        if !done.status.success() {
+            return Err("affected_plan needs a git repository.".into());
+        }
+        Ok(String::from_utf8_lossy(&done.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect())
+    };
+    let mut all = git(&["diff", "--name-only", "--relative", "HEAD"])?;
+    all.extend(git(&["ls-files", "--others", "--exclude-standard"])?);
+    all.sort();
+    all.dedup();
+    Ok(all)
+}
+
+/// Which commands cover what changed: rules from .spine.json, else pytest files named after the changed ones.
+fn plan(folder: &Path) -> Result<Value, String> {
+    let config: Value = match read_text(&folder.join(".spine.json")) {
+        Some(t) => {
+            serde_json::from_str(&t).map_err(|_| ".spine.json is not valid JSON.".to_string())?
+        }
+        None => json!({}),
+    };
+    let rules = config["rules"].as_array().cloned().unwrap_or_default();
+    let (mut commands, mut uncovered, mut tests): (Vec<String>, Vec<String>, Vec<String>) =
+        (vec![], vec![], vec![]);
+    for name in changed_files(folder)? {
+        let before = commands.len();
+        for rule in &rules {
+            if rule["changed"]
+                .as_str()
+                .and_then(glob)
+                .is_some_and(|g| g.is_match(&name))
+            {
+                commands.extend(rule["run"].as_str().map(str::to_string));
+            }
+        }
+        if commands.len() > before {
+            continue;
+        }
+        let path = Path::new(&name);
+        let mut found = vec![];
+        if rules.is_empty() && path.extension().is_some_and(|e| e == "py") {
+            let stem = path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if stem.starts_with("test_") {
+                found.push(folder.join(path));
+            } else {
+                find(folder, &format!("test_{stem}.py"), 0, &mut found);
+            }
+        }
+        let found: Vec<String> = found
+            .iter()
+            .filter(|f| f.exists())
+            .filter_map(|f| f.strip_prefix(folder).ok())
+            .map(|f| f.to_string_lossy().replace('\\', "/"))
+            .collect();
+        if found.is_empty() {
+            uncovered.push(name);
+        }
+        tests.extend(found);
+    }
+    tests.dedup();
+    if !tests.is_empty() {
+        let quoted: Vec<String> = tests.iter().map(|t| format!("\"{t}\"")).collect();
+        commands.push(format!("python -m pytest -q {}", quoted.join(" ")));
+    }
+    if let (false, Some(full)) = (uncovered.is_empty(), config["full"].as_str()) {
+        commands = vec![full.to_string()];
+    }
+    commands.dedup();
+    uncovered.truncate(20);
+    Ok(json!({"commands": commands, "not_covered": uncovered}))
+}
+
+// ---- the tools --------------------------------------------------------------------------------------------------
+
+impl Mcp {
+    fn port(&self) -> u16 {
+        std::env::var("SPINE_PORT")
+            .ok()
+            .and_then(|p| p.parse().ok())
+            .or_else(|| {
+                std::fs::read_to_string(self.data.join("port"))
+                    .ok()
+                    .and_then(|p| p.trim().parse().ok())
+            })
+            .unwrap_or(8765)
+    }
+
+    fn get(&self, path: &str) -> Option<Value> {
+        let port = self.port();
+        let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let mut s = TcpStream::connect_timeout(&address, Duration::from_millis(500)).ok()?;
+        s.set_read_timeout(Some(Duration::from_secs(10))).ok()?;
+        write!(s, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").ok()?;
+        let mut answer = String::new();
+        s.take(4_000_000).read_to_string(&mut answer).ok()?;
+        serde_json::from_str(answer.split_once("\r\n\r\n")?.1).ok()
+    }
+
+    /// Starts the monitor when nothing answers.
+    fn running(&self) -> bool {
+        let ours = || self.get("/health").is_some_and(|v| v["app"] == "spine");
+        if ours() {
+            return true;
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = Command::new(exe)
+                .arg("--background")
+                .creation_flags(NO_WINDOW)
+                .spawn();
+        }
+        (0..30).any(|_| {
+            std::thread::sleep(Duration::from_millis(300));
+            ours()
+        })
+    }
+
+    fn view(&self) -> Value {
+        self.get("/view").unwrap_or_default()
+    }
+
+    fn fixes(&self) -> Map<String, Value> {
+        read_text(&self.data.join("fixes.json"))
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_fixes(&self, known: &Map<String, Value>) -> bool {
+        let _ = std::fs::create_dir_all(&self.data);
+        serde_json::to_string_pretty(known)
+            .is_ok_and(|t| std::fs::write(self.data.join("fixes.json"), t).is_ok())
+    }
+
+    /// A digest: why, what to do, a few lines, and the fix noted last time.
+    fn failure(&self, found: &Value) -> Value {
+        let why = found["reason"]
+            .as_str()
+            .or_else(|| found["why"].as_str())
+            .unwrap_or("");
+        let mut out = json!({"step": found["step"], "kind": found["category"], "why": why, "next": found["next"],
+                             "lines": digest(&texts(&found["lines"]))});
+        let key = signature(why);
+        let mut known = self.fixes();
+        if let Some(fix) = known.get(&key).and_then(|e| e["fix"].as_str()) {
+            out["known_fix"] = json!(fix);
+        } else if found["severity"] == "error" && !why.is_empty() {
+            let times = known
+                .get(&key)
+                .and_then(|e| e["times"].as_u64())
+                .unwrap_or(0)
+                + 1;
+            known.insert(
+                key.clone(),
+                json!({"reason": cut(why, 300), "times": times}),
+            );
+            self.save_fixes(&known);
+            let _ = std::fs::write(self.data.join("last-failure.txt"), key);
+        }
+        out
+    }
+
+    fn build_status(&self) -> Value {
+        let view = self.view();
+        let run = &view["run"];
+        if run.is_null() {
+            return json!({"run": null, "hint": "Nothing has run yet. A build is followed when it is wrapped with check.py, or its log is added with watch_log."});
+        }
+        let mut out = Map::new();
+        for key in [
+            "state",
+            "kind",
+            "step",
+            "elapsed",
+            "percent",
+            "left",
+            "quiet_for",
+            "no_estimate",
+            "finish",
+            "tests",
+        ] {
+            if !run[key].is_null() {
+                out.insert(key.into(), run[key].clone());
+            }
+        }
+        out.insert("now".into(), run["sub_label"].clone());
+        let steps: Vec<Value> = run["steps"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|s| json!({"name": s["name"], "state": s["state"], "seconds": s["seconds"], "usual": s["usual"]}))
+            .collect();
+        out.insert("steps".into(), json!(steps));
+        let errors = view["incidents"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|i| i["severity"] == "error")
+            .count();
+        out.insert("errors_so_far".into(), json!(errors));
+        out.insert("alerts".into(), json!(alerts(&view["alerts"])));
+        if let Some(finish) = run["finish"].as_f64() {
+            out.insert(
+                "seconds_to_finish".into(),
+                json!((finish - now()).max(0.0).round()),
+            );
+        }
+        Value::Object(out)
+    }
+
+    fn wait(&self, minutes: f64) -> Value {
+        let look = || {
+            let view = self.view();
+            let errors: Vec<Value> = view["incidents"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|i| i["severity"] == "error")
+                .cloned()
+                .collect();
+            let stalls: HashSet<String> = view["alerts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|a| a["kind"].as_str())
+                .filter(|k| ["hung", "slow", "ram"].contains(k))
+                .map(str::to_string)
+                .collect();
+            let running: HashSet<String> = self
+                .get("/runs")
+                .and_then(|r| r.as_array().cloned())
+                .unwrap_or_default()
+                .iter()
+                .filter(|r| r["state"] == "running")
+                .filter_map(|r| r["id"].as_str().map(str::to_string))
+                .collect();
+            let latest = self
+                .get("/errors/latest")
+                .map(|v| v["error"].clone())
+                .unwrap_or_default();
+            (
+                view["run"]["state"] == "running",
+                errors,
+                stalls,
+                running,
+                latest,
+            )
+        };
+        let woke = |why: &str, mut rest: Value| {
+            rest["woke"] = json!(why);
+            rest
+        };
+        let (live, errors, stalls, mut running, latest) = look();
+        if live {
+            if let Some(first) = errors.first() {
+                return woke("error", self.failure(first)); // it already failed
+            }
+        }
+        let end = now() + minutes.clamp(0.0, 9.0) * 60.0;
+        while now() < end {
+            std::thread::sleep(Duration::from_secs(2));
+            let (_, _, new_stalls, new_running, newest) = look();
+            if newest["id"] != latest["id"] {
+                return woke("error", self.failure(&newest));
+            }
+            if running.difference(&new_running).next().is_some() {
+                return woke("run ended", self.build_status());
+            }
+            if new_stalls.difference(&stalls).next().is_some() {
+                return woke("stall", self.build_status());
+            }
+            running.extend(new_running);
+        }
+        woke("nothing new", self.build_status())
+    }
+
+    fn call(&self, name: &str, args: &Value) -> Option<Value> {
+        let text = |key: &str| args[key].as_str().unwrap_or("");
+        Some(match name {
+            "build_status" => self.build_status(),
+            "wait_for_first_error" => self.wait(args["minutes"].as_f64().unwrap_or(4.0)),
+            "latest_failure" => {
+                let found = self
+                    .get("/errors/latest")
+                    .map(|v| v["error"].clone())
+                    .unwrap_or_default();
+                if found.is_null() {
+                    json!({"error": null})
+                } else {
+                    self.failure(&found)
+                }
+            }
+            "run_errors" => {
+                let view = self.view();
+                let problems: Vec<Value> = view["incidents"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|i| {
+                        let mut f = self.failure(i);
+                        f["severity"] = i["severity"].clone();
+                        f
+                    })
+                    .collect();
+                let mut out = json!({"state": view["run"]["state"], "problems": problems});
+                let d = &view["run"]["diagnosis"];
+                if !d.is_null() {
+                    out["diagnosis"] = json!({"step": d["step"], "why": d["why"], "next": d["next"],
+                                              "lines": digest(&texts(&d["lines"]))});
+                }
+                out
+            }
+            "slow_spots" => {
+                let v = self.get("/slow").unwrap_or_default();
+                json!({"now": alerts(&v["now"]), "this_run": v["this_run"],
+                       "usual_seconds_of_biggest_steps": v["biggest_steps_usual_seconds"],
+                       "last_report": v["last_report"].as_str().unwrap_or("").lines().collect::<Vec<_>>()})
+            }
+            "runs_history" => {
+                let runs: Vec<Value> = self
+                    .get("/runs")
+                    .and_then(|r| r.as_array().cloned())
+                    .unwrap_or_default()
+                    .iter()
+                    .take(10)
+                    .map(|r| {
+                        json!({"state": r["state"], "kind": r["kind"], "step": r["step"],
+                                    "started": r["started"], "elapsed": r["elapsed"]})
+                    })
+                    .collect();
+                json!({"runs": runs})
+            }
+            "watch_status" => {
+                let running: Vec<Value> = self
+                    .get("/runs")
+                    .and_then(|r| r.as_array().cloned())
+                    .unwrap_or_default()
+                    .iter()
+                    .filter(|r| r["state"] == "running")
+                    .map(|r| json!({"kind": r["kind"], "step": r["step"], "elapsed": r["elapsed"]}))
+                    .collect();
+                json!({"running_now": running, "logs_added": self.watched().len(),
+                       "hint": "If your build is not in running_now, wrap it with check.py run, or call watch_log with its log file."})
+            }
+            "watch_log" => self.watch_log(text("path")),
+            "remember_fix" => {
+                let note = text("note").trim();
+                let key =
+                    std::fs::read_to_string(self.data.join("last-failure.txt")).unwrap_or_default();
+                let mut known = self.fixes();
+                let saved = !note.is_empty()
+                    && known.get_mut(&key).is_some_and(|e| {
+                        e["fix"] = json!(cut(note, 500));
+                        true
+                    })
+                    && self.save_fixes(&known);
+                json!({"saved": saved})
+            }
+            "affected_plan" => {
+                let folder = Path::new(text("folder"));
+                if folder.is_dir() {
+                    plan(folder).unwrap_or_else(|e| json!({"error": e}))
+                } else {
+                    json!({"error": "Give the project folder."})
+                }
+            }
+            _ => return None,
+        })
+    }
+
+    fn watched(&self) -> Vec<String> {
+        read_text(&self.data.join("watch.txt"))
+            .map(|t| {
+                t.lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Adds one log file to what Spine follows: only Spine's own list is changed.
+    fn watch_log(&self, path: &str) -> Value {
+        let full = std::path::absolute(path).unwrap_or_default();
+        let ok = full.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+            ["log", "err", "out"]
+                .iter()
+                .any(|k| e.eq_ignore_ascii_case(k))
+        });
+        if path.is_empty() || !ok {
+            return json!({"watching": false, "why": "Give the path of a .log, .err or .out file the build writes to."});
+        }
+        let full = full.to_string_lossy().into_owned();
+        if !self.watched().contains(&full) {
+            let _ = std::fs::create_dir_all(&self.data);
+            monitor_core::incidents::append(&self.data.join("watch.txt"), &format!("{full}\n"));
+        }
+        json!({"watching": true, "note": "The file may appear later. Spine picks it up within a few seconds."})
+    }
+
+    fn handle(&self, message: &Value) -> Option<Value> {
+        let params = &message["params"];
+        Some(match message["method"].as_str()? {
+            "initialize" => json!({
+                "protocolVersion": params["protocolVersion"].as_str().unwrap_or("2024-11-05"),
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "spine", "version": env!("CARGO_PKG_VERSION")},
+            }),
+            "ping" => json!({}),
+            "tools/list" => json!({"tools": tools()}),
+            "tools/call" => {
+                let answer = |text: String, error: bool| json!({"content": [{"type": "text", "text": text}], "isError": error});
+                if !self.running() {
+                    return Some(answer("Spine is not running.".into(), true));
+                }
+                match self.call(params["name"].as_str().unwrap_or(""), &params["arguments"]) {
+                    Some(result) => answer(
+                        scrub_all(result, &hide_words(&self.data)).to_string(),
+                        false,
+                    ),
+                    None => answer("No such tool.".into(), true),
+                }
+            }
+            _ => return None,
+        })
+    }
+}
+
+fn alerts(list: &Value) -> Vec<String> {
+    list.as_array()
+        .into_iter()
+        .flatten()
+        .map(|a| {
+            format!(
+                "{} Cause: {}",
+                a["text"].as_str().unwrap_or(""),
+                a["cause"].as_str().unwrap_or("")
+            )
+        })
+        .collect()
+}
+
+/// (name, what it does, its one argument as (name, type, help), whether it only reads)
+type Tool = (
+    &'static str,
+    &'static str,
+    Option<(&'static str, &'static str, &'static str)>,
+    bool,
+);
+
+const TOOLS: [Tool; 10] = [
+    (
+        "build_status",
+        "Where the current or last build is: state, step, percent, time left, step times, stalls.",
+        None,
+        true,
+    ),
+    (
+        "wait_for_first_error",
+        "Blocks until the first error, a stall or the end of a run. Use this instead of polling.",
+        Some((
+            "minutes",
+            "number",
+            "How long to wait at most (default 4, up to 9).",
+        )),
+        true,
+    ),
+    (
+        "latest_failure",
+        "The last failure: step, plain reason, what to do, the lines around it.",
+        None,
+        true,
+    ),
+    (
+        "run_errors",
+        "Every error and warning of the current or last run.",
+        None,
+        true,
+    ),
+    (
+        "slow_spots",
+        "What is slow or stuck now, the usual step times and the last slow report.",
+        None,
+        true,
+    ),
+    (
+        "runs_history",
+        "The last ten runs: how each ended and how long it took.",
+        None,
+        true,
+    ),
+    (
+        "watch_status",
+        "Whether Spine is following the build you are running.",
+        None,
+        true,
+    ),
+    (
+        "watch_log",
+        "Makes Spine follow a log file your build writes.",
+        Some((
+            "path",
+            "string",
+            "Full path of the .log, .err or .out file.",
+        )),
+        false,
+    ),
+    (
+        "remember_fix",
+        "After fixing a failure, note in one line what fixed it. Spine shows it next time.",
+        Some(("note", "string", "What fixed it, one line.")),
+        false,
+    ),
+    (
+        "affected_plan",
+        "Which checks the changed files need, instead of the whole build.",
+        Some(("folder", "string", "The project folder (a git repository).")),
+        true,
+    ),
+];
+
+fn tools() -> Vec<Value> {
+    TOOLS
+        .iter()
+        .map(|(name, about, argument, reads)| {
+            let mut properties = Map::new();
+            if let Some((key, kind, help)) = argument {
+                properties.insert((*key).into(), json!({"type": kind, "description": help}));
+            }
+            json!({"name": name, "description": about, "inputSchema": {"type": "object", "properties": properties},
+                   "annotations": {"readOnlyHint": reads}})
+        })
+        .collect()
+}
+
+/// Reads one JSON message per line until the client goes away.
+pub fn serve(data: PathBuf) {
+    let mcp = Mcp { data };
+    let mut out = std::io::stdout();
+    for line in std::io::stdin().lock().lines() {
+        let Ok(line) = line else { break };
+        let Ok(message) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if message.get("id").is_none() {
+            continue;
+        }
+        let mut reply = json!({"jsonrpc": "2.0", "id": message["id"]});
+        match mcp.handle(&message) {
+            Some(result) => reply["result"] = result,
+            None => reply["error"] = json!({"code": -32601, "message": "not supported"}),
+        }
+        if writeln!(out, "{reply}").and_then(|()| out.flush()).is_err() {
+            break;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_private_leaves() {
+        let line = r"FAILED C:\Users\someone\proj\tests\test_cart.py::test_total token=abc123 a@b.co Secretname ghp_abcdefghijklmnopqrstuvwxyz";
+        let out = scrub(line, &["secretname".to_string()]);
+        for gone in [
+            "someone",
+            "test_cart",
+            "abc123",
+            "a@b.co",
+            "Secretname",
+            "ghp_",
+        ] {
+            assert!(!out.contains(gone), "{gone} left in {out}");
+        }
+    }
+
+    #[test]
+    fn the_same_failure_matches_across_days() {
+        assert_eq!(
+            signature(r"Error in C:\a\b.py line 12"),
+            signature(r"Error in D:\x\y\b.py line 99")
+        );
+        assert_eq!(
+            digest(&[
+                "error: x 1",
+                "error: x 2",
+                "    quoted source",
+                "E assert 1 == 2"
+            ])
+            .len(),
+            2
+        );
+    }
+}

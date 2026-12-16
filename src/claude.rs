@@ -90,16 +90,6 @@ fn desktop_configs() -> Vec<PathBuf> {
         .collect()
 }
 
-/// A real Python: not the Windows Store's placeholder.  The desktop app may not share our PATH, so give it in full.
-fn python() -> Option<PathBuf> {
-    std::env::var_os("PATH")
-        .into_iter()
-        .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
-        .filter(|dir| !dir.to_string_lossy().contains("WindowsApps"))
-        .map(|dir| dir.join("python.exe"))
-        .find(|p| p.is_file())
-}
-
 /// Adds or removes the "spine" connector, leaving everything else in the file as it was.  A file that is not valid
 /// JSON is never touched, and the first change keeps a copy beside it.
 fn edit_config(file: &Path, entry: Option<&serde_json::Value>) -> bool {
@@ -142,14 +132,10 @@ fn edit_config(file: &Path, entry: Option<&serde_json::Value>) -> bool {
 
 /// Ordinary chats in the desktop app, on any plan, can then ask Spine about builds.
 fn desktop(app: &Path, remove: bool) -> bool {
-    let entry =
-        python().map(|p| serde_json::json!({"command": p, "args": [app.join("mcp_server.py")]}));
-    if !remove && entry.is_none() {
-        return false;
-    }
+    let entry = serde_json::json!({"command": app.join("spine.exe"), "args": ["--mcp"]});
     let mut ok = true;
     for file in desktop_configs() {
-        ok &= edit_config(&file, entry.as_ref().filter(|_| !remove));
+        ok &= edit_config(&file, Some(&entry).filter(|_| !remove));
     }
     ok
 }
@@ -191,13 +177,13 @@ pub fn connect(app: &Path, remove: bool) -> bool {
         env("LOCALAPPDATA").join("Spine").display()
     );
     ok &= std::fs::write(skills.join("spine-indicator").join("app.txt"), paths).is_ok();
-    let server = app.join("mcp_server.py");
+    let server = app.join("spine.exe");
     ok && program.is_some_and(|program| {
-        let mut args: Vec<&std::ffi::OsStr> =
-            ["mcp", "add", "--scope", "user", "spine", "--", "python"]
-                .map(std::ffi::OsStr::new)
-                .to_vec();
+        let mut args: Vec<&std::ffi::OsStr> = ["mcp", "add", "--scope", "user", "spine", "--"]
+            .map(std::ffi::OsStr::new)
+            .to_vec();
         args.push(server.as_os_str());
+        args.push(std::ffi::OsStr::new("--mcp"));
         quiet(&program, &args)
     })
 }

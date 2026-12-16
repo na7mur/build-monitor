@@ -19,7 +19,8 @@ It also gives AI coding tools such as Claude a cheap way to know what happened, 
    with no administrator rights, and closes a running copy by itself.
 2. Press **Install**. That is all: Spine opens, starts with Windows, keeps itself up to date, and connects itself to
    Claude if Claude is on this PC. In the desktop app, ordinary chats (any plan) can then ask it about your builds after a
-   restart of the app; in Claude Code you also get the line and panel above the chat box. The connector needs Python.
+   restart of the app; in Claude Code you also get the line and panel above the chat box. The connector is built into
+   `spine.exe`, so nothing else needs installing.
 
 Spine opens in its own small window (about 15 MB of memory): tabs for the current step, errors, details and slow spots,
 arrows to look at past runs, and buttons to open the log, copy a summary, free memory or stop it. "Web" opens the same
@@ -85,12 +86,12 @@ Put these in `%LOCALAPPDATA%\Spine` (all optional, see `examples/`):
 - `config.json`: `github_repo` (follow its GitHub Actions runs, needs a signed-in `gh`), `keep_running` (programs
   the Free RAM button must leave alone) and `hide_words`.
 
-It uses port 8765. If another program holds that, it takes the next free one and `check.py` and `mcp_server.py` find it
+It uses port 8765. If another program holds that, it takes the next free one and `check.py` and the connector find it
 by themselves. `port` in `config.json` or `SPINE_PORT` picks another, and `SPINE_DATA` moves the data folder.
 
 ## Use it from Claude or another MCP client
 
-Tick **Connect Claude Code** in the installer (needs Python), then start a new Claude Code session. You get:
+Tick **Connect Claude Code** in the installer , then start a new Claude Code session. You get:
 
 - **A line above the chat box** with a coloured dot and the live state, such as `Spine · Building 62% · tests · 3m left`,
   and whether this session's build is being watched.
@@ -118,8 +119,7 @@ your changes need (rules in `.spine.json`).
 **Export a chat:** type `/spine-export` in Claude Code to save the conversation as a text file for another reviewer. Ask
 for the files too and they are saved as a separate zip. Nothing is uploaded.
 
-For another MCP client, add `python <install folder>\mcp_server.py` as a stdio server and give it
-`skill/spine/SKILL.md` as instructions.
+For another MCP client, add `spine.exe --mcp` as a stdio server and give it `skill/spine/SKILL.md` as instructions.
 
 The server runs no commands; the only things it writes are Spine's own watch list and fix notes. Because the client may be someone else's service, it removes paths, file and test names,
 tokens, e-mail addresses, your user name, your `hide_words` and quoted source lines before answering. This is pattern

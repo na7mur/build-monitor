@@ -42,13 +42,12 @@ RestartApplications=no
 ; One page, one button: everything is set up and nothing is asked.
 WizardReady=Spine
 ReadyLabel1=by nazmur
-ReadyLabel2b=Press Install. Spine starts with Windows, keeps itself up to date and connects itself to Claude if Claude is on this PC (the connector needs Python).
+ReadyLabel2b=Press Install. Spine starts with Windows, keeps itself up to date and connects itself to Claude if Claude is on this PC.
 ButtonInstall=&Install
 
 [Files]
 Source: "..\target\release\spine.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\check.py"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\mcp_server.py"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\export_chat.py"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\update.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
@@ -62,6 +61,7 @@ Source: "..\mod\*"; DestDir: "{app}\mod"; Flags: ignoreversion recursesubdirs
 [InstallDelete]
 Type: files; Name: "{app}\spine-remove.exe"
 Type: files; Name: "{app}\claude-connect.ps1"
+Type: files; Name: "{app}\mcp_server.py"
 
 [Icons]
 Name: "{userprograms}\Spine"; Filename: "{app}\spine.exe"

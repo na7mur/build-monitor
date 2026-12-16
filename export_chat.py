@@ -21,6 +21,43 @@ NOISE = re.compile(r"<(system-reminder|local-command-\w+|command-\w+)>.*?</\1>",
 MAX_FILE = 5_000_000
 
 
+SECRETS = re.compile(r"(?i)(gh[pousr]_\w{20,}|github_pat_\w{20,}|sk-[\w-]{16,}|AKIA[0-9A-Z]{16}|"
+                     r"xox[abprs]-[\w-]{10,}|eyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]+|"
+                     r"(?<=token=)\S+|(?<=key=)\S+|(?<=password=)\S+)")
+URLS = re.compile(r"(?i)\b(?:https?|wss?|ftp|file)://\S+")
+EMAILS = re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+")
+# Windows, UNC and unix paths, also with doubled backslashes; spaces inside folder names are swallowed too.
+PATHS = re.compile(r"(?:%\w+%|[A-Za-z]:|\\\\)[\\/]+[^\"'<>|\r\n]*|(?<![\w.])/(?:home|Users)/\S+|"
+                   r"(?:[\w.-]+[\\/]+){1,}[\w.-]+")
+FILES = re.compile(r"\b[\w.-]+\.(?:py|rs|ps1|pyd|dll|exe|toml|json|iss|spec|md|log|txt|zip|ico)\b(?::\d+)*", re.I)
+TESTS = re.compile(r"\btest_\w+(?:\[[^\]]*\])?|\btests\.\w+")
+
+
+def hidden_words() -> list[str]:
+    """Your own project or company names, from "hide_words" in config.json: never sent to the AI tool."""
+    data = os.environ.get("SPINE_DATA") or os.path.join(os.environ.get("LOCALAPPDATA", ""), "Spine")
+    try:
+        with open(os.path.join(data, "config.json"), encoding="utf-8-sig") as f:
+            return [w for w in json.load(f).get("hide_words", []) if isinstance(w, str) and len(w) > 2]
+    except (OSError, ValueError, AttributeError):
+        return []
+
+
+def scrub(text: str) -> str:
+    text = SECRETS.sub("<secret>", text)
+    text = URLS.sub("<url>", text)
+    text = EMAILS.sub("<email>", text)
+    text = PATHS.sub("<path>", text)
+    text = FILES.sub("<file>", text)
+    text = TESTS.sub("<test>", text)
+    for word in hidden_words():
+        text = re.sub(rf"\b\w*{re.escape(word)}\w*", "<name>", text, flags=re.I)
+    for name in {os.environ.get("USERNAME", ""), os.path.basename(os.environ.get("USERPROFILE", ""))}:
+        if len(name) > 2:
+            text = re.sub(re.escape(name), "<user>", text, flags=re.I)
+    return text
+
+
 def find_chat(session: str) -> Path:
     projects = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects"
     found = list(projects.glob(f"*/{session}.jsonl" if session else "*/*.jsonl"))
@@ -71,8 +108,7 @@ def main(argv: list[str] | None = None) -> int:
 
     clean = lambda text: text
     if given.redact:
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
-        from mcp_server import scrub as clean  # the same rules the MCP server uses
+        clean = scrub  # the same rules the connector uses
 
     blocks, files = read_chat(find_chat(given.session))
     out = Path(given.out)

@@ -8,6 +8,7 @@
 
 mod claude;
 mod jobs;
+mod mcp;
 mod procs;
 mod ram;
 mod service;
@@ -277,6 +278,10 @@ fn main() {
             &here,
             wanted("--disconnect-claude"),
         )));
+    }
+    if wanted("--mcp") {
+        mcp::serve(data_folder());
+        return;
     }
     if wanted("--window") {
         window::run(data_folder());

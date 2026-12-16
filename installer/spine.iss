@@ -83,6 +83,7 @@ Type: files; Name: "{app}\connected.txt"
 [Code]
 var
   WasRunning: Boolean;
+  WindowWasOpen: Boolean;
 
 function IsRunning: Boolean;
 var
@@ -119,6 +120,7 @@ var
   Exe: String;
 begin
   WasRunning := FileExists(ExpandConstant('{app}\spine.exe')) and IsRunning;
+  WindowWasOpen := FindWindowByClassName('SpineWindow') <> 0;
   StopSpine;
   // Whatever still holds it, a running program can be renamed: the install never stops on it.
   Exe := ExpandConstant('{app}\spine.exe');
@@ -192,7 +194,12 @@ var
 begin
   // A normal install opens Spine from [Run]; only a quiet update starts it here.
   if (Step = ssPostInstall) and WizardSilent then
+  begin
     Exec(ExpandConstant('{app}\spine.exe'), '--background', '', SW_HIDE, ewNoWait, Code);
+    // An update that closed the window opens it again.
+    if WindowWasOpen then
+      Exec(ExpandConstant('{app}\spine.exe'), '', '', SW_SHOW, ewNoWait, Code);
+  end;
 end;
 
 function InitializeUninstall: Boolean;

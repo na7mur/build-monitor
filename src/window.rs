@@ -15,7 +15,8 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 const W: i32 = 440;
-const H: i32 = 620;
+const H: i32 = 654;
+const UPDATE: (f32, f32, f32, f32) = (24.0, 610.0, 392.0, 30.0);
 const TABS: [&str; 4] = ["Main", "Errors", "Details", "Slow"];
 const BUTTONS: [(&str, f32, f32); 4] = [
     ("Open log", 24.0, 92.0),
@@ -44,6 +45,9 @@ struct State {
     session: String,
     menu: bool,
     pinned: bool,
+    /// What the last update check said, and whether one is under way.
+    update: String,
+    updating: bool,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -225,7 +229,7 @@ fn targets() -> Vec<(f32, f32, f32, f32)> {
         (w - 50.0, 14.0, 32.0, 30.0),
     ];
     all.extend((0..TABS.len()).map(|i| (24.0 + i as f32 * 99.0, 50.0, 95.0, 28.0)));
-    all.extend([PICKER, PIN, POPOUT]);
+    all.extend([PICKER, PIN, POPOUT, UPDATE]);
     all.extend(BUTTONS.iter().map(|&(_, x, width)| (x, 566.0, width, 34.0)));
     all
 }
@@ -369,6 +373,32 @@ fn frame(c: &Canvas, s: &State) {
             false,
         );
     }
+    let over = hot(s, UPDATE.0 + 1.0, UPDATE.1 + 1.0);
+    c.fill(
+        UPDATE.0,
+        UPDATE.1,
+        UPDATE.2,
+        UPDATE.3,
+        10.0,
+        if over { gdi::LINE } else { gdi::CARD },
+    );
+    let words = if s.update.is_empty() {
+        concat!(
+            "Check for updates \u{b7} you have ",
+            env!("CARGO_PKG_VERSION")
+        )
+        .to_string()
+    } else {
+        s.update.clone()
+    };
+    c.text(
+        (w / 2.0, 625.0),
+        &short(&words, 62),
+        13.0,
+        gdi::TEXT,
+        false,
+        false,
+    );
     for (label, x, width) in BUTTONS {
         let label = if label == "Stop Spine" && !s.online {
             "Start Spine"
@@ -761,6 +791,8 @@ fn press(window: HANDLE, s: &mut State, x: f32, y: f32) {
         gdi::stay_on_top(window, s.pinned);
     } else if within(at, POPOUT) {
         pop_out();
+    } else if within(at, UPDATE) {
+        check_for_updates(s);
     } else if (566.0..600.0).contains(&y) {
         match BUTTONS
             .iter()
@@ -809,6 +841,83 @@ fn press(window: HANDLE, s: &mut State, x: f32, y: f32) {
             _ => {}
         }
     }
+}
+
+/// Is something being built or tested right now?
+fn busy(data: &std::path::Path) -> bool {
+    let status: Value = ask(port(data), "GET", "/status")
+        .and_then(|b| serde_json::from_str(&b).ok())
+        .unwrap_or_default();
+    status["run"]["state"] == "running" || !status["unlogged"].is_null()
+}
+
+/// Runs the installed updater and returns the last thing it said.
+fn updater(script: &std::path::Path, check_only: bool) -> String {
+    let mut command = Command::new("powershell");
+    command
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(script)
+        .args(["-Current", env!("CARGO_PKG_VERSION"), "-Manual"])
+        .env_remove("PSModulePath")
+        .creation_flags(0x0800_0000);
+    if check_only {
+        command.arg("-CheckOnly");
+    }
+    command
+        .output()
+        .ok()
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "Could not check for updates.".into())
+}
+
+fn say_update(words: String, done: bool) {
+    with_state(|s| {
+        s.update = words;
+        s.updating = !done;
+    });
+}
+
+/// Looks for a newer version and installs it quietly, waiting while a build is being watched.
+fn check_for_updates(s: &mut State) {
+    if s.updating {
+        return;
+    }
+    let folder = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(PathBuf::from))
+        .unwrap_or_default();
+    let script = folder.join("update.ps1");
+    if !folder.join("unins000.exe").exists() || !script.exists() {
+        s.update = "This copy was not installed, so it does not update itself.".into();
+        return;
+    }
+    s.update = "Checking\u{2026}".into();
+    s.updating = true;
+    let data = s.data.clone();
+    std::thread::spawn(move || {
+        while busy(&data) {
+            // Only say what is there; never install over a running build.
+            let found = updater(&script, true);
+            if !found.ends_with("is available.") {
+                return say_update(found, true);
+            }
+            say_update(format!("{found} Installing when the build ends."), false);
+            while busy(&data) {
+                std::thread::sleep(Duration::from_secs(10));
+            }
+        }
+        say_update(
+            "Looking, and installing if there is something newer\u{2026}".into(),
+            false,
+        );
+        say_update(updater(&script, false), true);
+    });
 }
 
 /// The first press says what would be freed; the second does it.  Nothing is ever closed.
@@ -929,6 +1038,8 @@ pub fn run(data: PathBuf, another: bool) {
         session: String::new(),
         menu: false,
         pinned: false,
+        update: String::new(),
+        updating: false,
     });
     std::thread::spawn(move || poll(data));
     let shape = gdi::Shape {

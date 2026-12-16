@@ -43,7 +43,7 @@ time left judged from earlier steps. It needs **Connect Claude**, and no AI call
 
 ## Updates
 
-An installed Spine updates itself: a minute after it starts, then daily, it asks GitHub for the latest release, checks
+The window has a **Check for updates** button. An installed Spine also updates itself: a minute after it starts, then every few hours, it asks GitHub for the latest release, checks
 the installer against the SHA-256 GitHub publishes, and installs it quietly, never during a build. Nothing about your PC
 is sent. To turn it off, put `{"auto_update": false}` in `%LOCALAPPDATA%\Spine\config.json`. The zip version does not
 update itself.

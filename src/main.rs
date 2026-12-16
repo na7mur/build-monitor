@@ -245,7 +245,7 @@ fn update_loop(shared: &Shared) {
             .env_remove("PSModulePath")
             .creation_flags(0x0800_0000)
             .status();
-        wait = 24 * 3600;
+        wait = 4 * 3600;
     }
 }
 

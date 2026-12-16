@@ -6,6 +6,7 @@
 //! GET /status  /runs  /errors/latest  /slow  /view  /events (SSE)  /health  /  (the page)
 #![windows_subsystem = "windows"]
 
+mod jobs;
 mod procs;
 mod ram;
 mod service;
@@ -186,6 +187,11 @@ fn serve(mut stream: TcpStream, shared: &Shared, port: u16, started: f64) -> std
         ("POST", "/open") => {
             open_window();
             json!({"ok": true})
+        }
+        ("POST", "/job") => {
+            let ok = shared.lock().jobs.report(&value, now());
+            shared.push();
+            json!({"ok": ok})
         }
         ("POST", "/open/log") => json!({"ok": shared.lock().open_file("log", &value)}),
         ("POST", "/open/slow") => json!({"ok": shared.lock().open_file("slow", &value)}),

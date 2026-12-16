@@ -90,6 +90,60 @@ fn draw(c: &Canvas, s: &State) {
     c.fill(0.0, 0.0, w, H as f32, 0.0, gdi::BG);
     c.text((24.0, 28.0), "Spine", 24.0, gdi::TEXT, true, true);
     c.text((90.0, 31.0), "by nazmur", 13.0, gdi::DIM, false, true);
+    // Claude's own job, when it has a to-do list, sits above the build.
+    let job = &s.view["jobs"][0];
+    let top = if job.is_object() { 108.0 } else { 0.0 };
+    if job.is_object() {
+        let percent = job["percent"].as_f64().unwrap_or(0.0) as f32;
+        let (done, total) = (
+            job["done"].as_u64().unwrap_or(0),
+            job["total"].as_u64().unwrap_or(0),
+        );
+        let tone = if done == total { gdi::GREEN } else { gdi::BLUE };
+        c.fill(24.0, 56.0, w - 48.0, 96.0, 14.0, gdi::CARD);
+        c.text(
+            (42.0, 76.0),
+            &short(
+                &format!("Claude \u{b7} {}", job["title"].as_str().unwrap_or("")),
+                40,
+            ),
+            14.0,
+            gdi::TEXT,
+            true,
+            true,
+        );
+        let left = job["left"]
+            .as_f64()
+            .map(|l| format!(" \u{b7} about {} left", span(l)))
+            .unwrap_or_default();
+        c.text_right(
+            (w - 42.0, 76.0),
+            &format!("{done} of {total}{left}"),
+            13.0,
+            gdi::DIM,
+        );
+        c.fill(42.0, 98.0, w - 130.0, 10.0, 5.0, gdi::TRACK);
+        if percent > 0.0 {
+            c.fill(
+                42.0,
+                98.0,
+                ((w - 130.0) * percent / 100.0).max(10.0),
+                10.0,
+                5.0,
+                tone,
+            );
+        }
+        c.text_right(
+            (w - 42.0, 103.0),
+            &format!("{}%", percent.round()),
+            13.0,
+            gdi::TEXT,
+        );
+        let now = job["current"]
+            .as_str()
+            .unwrap_or(if done == total { "All done" } else { "" });
+        c.text((42.0, 132.0), &short(now, 54), 13.0, gdi::DIM, false, true);
+    }
     let run = &s.view["run"];
     let state = run["state"].as_str().unwrap_or("");
     let (tone, title) = match state {
@@ -100,10 +154,10 @@ fn draw(c: &Canvas, s: &State) {
         "ended" => (gdi::AMBER, "Ended"),
         _ => (gdi::DIM, "Idle"),
     };
-    c.fill(24.0, 56.0, w - 48.0, 128.0, 14.0, gdi::CARD);
-    c.outline(24.0, 56.0, w - 48.0, 128.0, 14.0, tone);
-    c.fill(42.0, 80.0, 12.0, 12.0, 6.0, tone);
-    c.text((64.0, 86.0), title, 26.0, gdi::TEXT, true, true);
+    c.fill(24.0, 56.0 + top, w - 48.0, 128.0, 14.0, gdi::CARD);
+    c.outline(24.0, 56.0 + top, w - 48.0, 128.0, 14.0, tone);
+    c.fill(42.0, 80.0 + top, 12.0, 12.0, 6.0, tone);
+    c.text((64.0, 86.0 + top), title, 26.0, gdi::TEXT, true, true);
     let running = state == "running";
     let step = run["step"].as_str().unwrap_or("");
     let detail = if !s.online {
@@ -126,7 +180,7 @@ fn draw(c: &Canvas, s: &State) {
         )
     };
     c.text(
-        (42.0, 120.0),
+        (42.0, 120.0 + top),
         &short(&detail, 52),
         14.0,
         gdi::DIM,
@@ -147,7 +201,7 @@ fn draw(c: &Canvas, s: &State) {
             100.0 * done as f64 / steps.len().max(1) as f64
         }
     } as f32;
-    c.fill(42.0, 148.0, w - 130.0, 10.0, 5.0, gdi::TRACK);
+    c.fill(42.0, 148.0 + top, w - 130.0, 10.0, 5.0, gdi::TRACK);
     if percent > 0.0 {
         c.fill(
             42.0,
@@ -159,20 +213,23 @@ fn draw(c: &Canvas, s: &State) {
         );
     }
     c.text_right(
-        (w - 42.0, 153.0),
+        (w - 42.0, 153.0 + top),
         &format!("{}%", percent.round()),
         13.0,
         gdi::TEXT,
     );
 
-    let mut y = 212.0;
+    let mut y = 212.0 + top;
     if let Some(steps) = run["steps"].as_array() {
         // Instant steps are noise once they are done; the newest twelve rows fit.
         let shown: Vec<&Value> = steps
             .iter()
             .filter(|x| x["state"] != "done" || x["seconds"].as_f64().unwrap_or(0.0) >= 1.0)
             .collect();
-        for item in shown.iter().skip(shown.len().saturating_sub(12)) {
+        for item in shown
+            .iter()
+            .skip(shown.len().saturating_sub(if top > 0.0 { 8 } else { 12 }))
+        {
             let kind = item["state"].as_str().unwrap_or("");
             let colour = match kind {
                 "done" => gdi::GREEN,

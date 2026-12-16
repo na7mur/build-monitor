@@ -205,7 +205,7 @@ fn draw(c: &Canvas, s: &State) {
     if percent > 0.0 {
         c.fill(
             42.0,
-            148.0,
+            148.0 + top,
             ((w - 130.0) * percent / 100.0).max(10.0),
             10.0,
             5.0,

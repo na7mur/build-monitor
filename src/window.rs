@@ -510,7 +510,7 @@ fn main_page(c: &Canvas, s: &State) {
         .map(Vec::as_slice)
         .unwrap_or_default();
     let detail = if !s.online {
-        "Start Spine from the Start menu.".to_string()
+        "Press Start Spine below.".to_string()
     } else if state == "running" {
         let step = run["step"].as_str().unwrap_or("");
         format!(

@@ -29,13 +29,17 @@ try {
     New-Item -ItemType Directory -Force (Split-Path $file) | Out-Null
     $ProgressPreference = 'SilentlyContinue'
     Invoke-WebRequest $asset.browser_download_url -OutFile $file -UseBasicParsing -TimeoutSec 300
-    if ((Get-FileHash $file -Algorithm SHA256).Hash -ne $asset.digest.Substring(7)) {
+    # Not Get-FileHash: started from a PowerShell 7 window, Windows PowerShell cannot find that command.
+    $stream = [IO.File]::OpenRead($file)
+    try { $hash = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($stream)).Replace('-', '') }
+    finally { $stream.Dispose() }
+    if ($hash -ne $asset.digest.Substring(7)) {
         Remove-Item $file
         Say "The download of $latest did not match its published hash; not installed."; return
     }
     if ($CheckOnly) { Remove-Item $file; Say "Version $latest is available and verified."; return }
     Say "Updating $Current to $latest."
-    Start-Process $file -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
+    Start-Process $file -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-'
 } catch {
     Say "Could not check for updates: $($_.Exception.Message)"
 }

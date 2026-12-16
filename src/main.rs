@@ -241,6 +241,8 @@ fn update_loop(shared: &Shared) {
             .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
             .arg(&script)
             .args(["-Current", env!("CARGO_PKG_VERSION")])
+            // A PowerShell 7 parent's module list breaks Windows PowerShell: let it use its own.
+            .env_remove("PSModulePath")
             .creation_flags(0x0800_0000)
             .status();
         wait = 24 * 3600;

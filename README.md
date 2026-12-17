@@ -52,7 +52,7 @@ the checks and `{"update_without_asking": true}` installs without asking. The zi
 
 When Claude works on something (a to-do list or a watched build), Spine opens a small window for it, in its own colour,
 up to four at once, without taking your keyboard. Close one and that task gets no more. A finished one leaves after a
-few minutes; a failed one stays. `{"auto_windows": false}` in the same file turns them off.
+few minutes; a failed one stays for two hours. `{"auto_windows": false}` in the same file turns them off.
 
 ## Use it with any project
 

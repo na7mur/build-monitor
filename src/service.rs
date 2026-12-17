@@ -843,7 +843,14 @@ impl Monitor {
         let facts: Vec<RunFacts> = self
             .runs
             .values()
-            .filter(|r| !r.quiet && (r.state == RunState::Running || at - r.last_output < 7200.0))
+            .filter(|r| {
+                let failed = r.state == RunState::Stopped
+                    || r.state == RunState::Unsure
+                    || (r.state == RunState::Ended && self.incidents.failed(&r.id));
+                !r.quiet
+                    && (r.state == RunState::Running
+                        || at - r.last_output < if failed { 7200.0 } else { 600.0 })
+            })
             .map(|r| RunFacts {
                 id: r.id.clone(),
                 session: r.session.clone(),
@@ -892,16 +899,21 @@ impl Monitor {
                     .find(|t| t["key"] == key.as_str())
                     .and_then(|t| t["title"].as_str())
                     .unwrap_or("");
-                let short: String = key.chars().take(8).collect();
-                let title = clean_names(&format!("Spine \u{b7} {label} \u{b7} {short}"));
+                // The whole key: two tasks must never share a title, or the second window would give way.
+                let title = format!("Spine \u{b7} {} \u{b7} {key}", clean_names(label));
                 (key, place, title)
             })
             .collect()
     }
 
     /// Everything one task's window shows; asking is also how the window says it is still there.
-    pub fn task_view(&mut self, key: &str) -> Value {
+    pub fn task_view(&mut self, value: &str) -> Value {
+        // "key&place=N": the window also says where it is, so a restarted monitor does not cover it.
+        let (key, place) = value.split_once("&place=").unwrap_or((value, ""));
         self.windows.seen(key, now());
+        if let Ok(place) = place.parse() {
+            self.windows.at(key, place);
+        }
         let task = self.tasks().into_iter().find(|t| t["key"] == key);
         let run = task
             .as_ref()

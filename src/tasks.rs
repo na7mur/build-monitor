@@ -42,23 +42,22 @@ pub fn assign(tasks: &mut [Value], given: &mut Vec<(String, u32)>) {
         .iter()
         .filter_map(|t| t["key"].as_str().map(str::to_string))
         .collect();
+    let mut used: Vec<u32> = vec![];
     for (task, key) in tasks.iter_mut().zip(&keys) {
         let had = given.iter().find(|g| &g.0 == key).map(|g| g.1);
-        let found = had.unwrap_or_else(|| {
-            let taken: Vec<u32> = given
-                .iter()
-                .filter(|g| keys.contains(&g.0))
-                .map(|g| g.1)
-                .collect();
+        // Its old colour, unless a task already listed has taken it while this one was away.
+        let found = had.filter(|c| !used.contains(c)).unwrap_or_else(|| {
             let first = colour(key);
             let at = COLOURS.iter().position(|c| *c == first).unwrap_or(0);
             let free = (0..COLOURS.len())
                 .map(|i| COLOURS[(at + i) % COLOURS.len()])
-                .find(|c| !taken.contains(c))
+                .find(|c| !used.contains(c))
                 .unwrap_or(first);
+            given.retain(|g| &g.0 != key);
             given.push((key.clone(), free));
             free
         });
+        used.push(found);
         task["colour"] = json!(found);
     }
     let extra = given.len().saturating_sub(100);
@@ -189,6 +188,11 @@ impl Windows {
 
     pub fn seen(&mut self, key: &str, now: f64) {
         self.live.insert(key.to_string(), now);
+    }
+
+    /// Where a window says it sits.
+    pub fn at(&mut self, key: &str, place: usize) {
+        self.places.insert(key.to_string(), place);
     }
 
     /// The window closed itself, its task being over: new work may open one again.

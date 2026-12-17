@@ -46,7 +46,7 @@ struct State {
     update: String,
     updating: bool,
     /// The one task this window is for; None is the main window.
-    task: Option<String>,
+    task: Option<(String, i32)>,
     /// Since when its task has had nothing to show, and whether the window should now close itself.
     over: Option<(u64, std::time::Instant)>,
     close: bool,
@@ -92,9 +92,27 @@ fn view_of(port: u16, chosen: &str) -> Option<Value> {
 }
 
 /// What one task's window shows.
-fn task_of(port: u16, key: &str) -> Option<Value> {
-    let path = format!("/task?key={}", key.replace(' ', "%20"));
+fn task_of(port: u16, key: &str, place: i32) -> Option<Value> {
+    let path = format!("/task?key={}&place={place}", key.replace(' ', "%20"));
     ask(port, "GET", &path).and_then(|b| serde_json::from_str(&b).ok())
+}
+
+/// What this window shows now: everything, or one task, or one of its earlier runs.
+fn fetch(port: u16, task: Option<&(String, i32)>, chosen: &str) -> Option<Value> {
+    let Some((key, place)) = task else {
+        return view_of(port, chosen);
+    };
+    // Also asked while an earlier run is shown: it is how the monitor knows the window is here.
+    let own = task_of(port, key, *place)?;
+    if chosen.is_empty() {
+        return Some(own);
+    }
+    view_of(port, chosen).map(|mut view| {
+        for only in ["task", "history", "alerts", "jobs"] {
+            view[only] = own[only].clone();
+        }
+        view
+    })
 }
 
 /// A finished task's window leaves after three minutes, a quiet or vanished one after fifteen; a failure stays.
@@ -106,28 +124,12 @@ fn linger(state: &str) -> Option<u64> {
     }
 }
 
-fn poll(data: PathBuf, task: Option<String>) {
+fn poll(data: PathBuf, task: Option<(String, i32)>) {
     // Seconds in a row without an answer, and when a restart was last tried.
     let (mut lost, mut tried) = (0u32, 0u32);
     loop {
         let chosen = with_state(|s| s.chosen.clone()).unwrap_or_default();
-        let view = match &task {
-            Some(key) => {
-                // Also asked while an earlier run is shown: it is how the monitor knows the window is here.
-                let own = task_of(port(&data), key);
-                match own {
-                    Some(own) if !chosen.is_empty() => {
-                        view_of(port(&data), &chosen).map(|mut v| {
-                            v["task"] = own["task"].clone();
-                            v["history"] = own["history"].clone();
-                            v
-                        })
-                    }
-                    own => own,
-                }
-            }
-            None => view_of(port(&data), &chosen),
-        };
+        let view = fetch(port(&data), task.as_ref(), &chosen);
         // The monitor went away by itself (a crash): bring it back.  Stop leaves a mark and is left alone.
         lost = if view.is_some() { 0 } else { lost + 1 };
         tried = tried.saturating_sub(1);
@@ -137,7 +139,7 @@ fn poll(data: PathBuf, task: Option<String>) {
         }
         with_state(|s| {
             s.online = view.is_some();
-            if let (Some(key), Some(v)) = (&task, &view) {
+            if let (Some((key, _)), Some(v)) = (&task, &view) {
                 let state = v["task"]["state"].as_str().unwrap_or("");
                 match linger(state).filter(|_| s.chosen.is_empty()) {
                     Some(wait) => {
@@ -557,25 +559,20 @@ fn overview(c: &Canvas, tasks: &[Value]) {
         14.0,
         gdi::CARD,
     );
-    let (mut done, mut total, mut active) = (0u64, 0u64, 0);
-    let mut sum = 0.0;
-    for t in tasks {
-        active += u32::from(t["state"] == "active");
+    // What is being worked on counts, builds and to-do lists alike; with nothing going, everything does.
+    // The bar and the words above it are over the same tasks.
+    let active = tasks.iter().filter(|t| t["state"] == "active").count();
+    let counted: Vec<&Value> = tasks
+        .iter()
+        .filter(|t| active == 0 || t["state"] == "active")
+        .collect();
+    let (mut done, mut total, mut sum) = (0u64, 0u64, 0.0);
+    for t in &counted {
         done += t["done"].as_u64().unwrap_or(0);
         total += t["total"].as_u64().unwrap_or(0);
         sum += t["percent"].as_f64().unwrap_or(0.0);
     }
-    // What is being worked on counts, builds and to-do lists alike; with nothing going, everything does.
-    let working: Vec<f64> = tasks
-        .iter()
-        .filter(|t| t["state"] == "active")
-        .map(|t| t["percent"].as_f64().unwrap_or(0.0))
-        .collect();
-    let percent = if working.is_empty() {
-        sum / tasks.len().max(1) as f64
-    } else {
-        working.iter().sum::<f64>() / working.len() as f64
-    } as f32;
+    let percent = (sum / counted.len().max(1) as f64) as f32;
     c.text((42.0, 136.0), "All tasks", 14.0, gdi::TEXT, true, true);
     let words = if total > 0 {
         format!("{active} working \u{b7} {done} of {total} steps")
@@ -997,7 +994,7 @@ fn step_history(s: &mut State, older: bool) {
     };
     s.chosen = chosen;
     s.scroll = 0;
-    if let Some(v) = view_of(port(&s.data), &s.chosen) {
+    if let Some(v) = fetch(port(&s.data), s.task.as_ref(), &s.chosen) {
         s.view = v;
     }
 }
@@ -1318,7 +1315,7 @@ pub fn run(data: PathBuf, another: bool, task: Option<(String, i32, Option<Strin
             .unwrap_or_else(|| format!("Spine \u{b7} {key}"))
     });
     let place = task.as_ref().map(|t| t.1);
-    let task = task.map(|t| t.0);
+    let task = task.map(|t| (t.0, t.1));
     let exists = task.is_some() || !another;
     if exists && gdi::focus_quietly("SpineWindow", &title, task.is_none()) {
         return;

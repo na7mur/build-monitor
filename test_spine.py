@@ -131,6 +131,16 @@ class Resume(unittest.TestCase):
         self.assertEqual(list(check.DATA.glob("*.tmp")), [])
 
 
+class PlainTitle(unittest.TestCase):
+    def test_a_run_is_named_for_its_project_and_job_not_its_command(self):
+        root = str(Path(__file__).resolve().parent)
+        self.assertEqual(check.plain_title(root, ["bash", "tools/build.sh"]), "Spine \u00b7 Build")
+        self.assertEqual(check.plain_title(root, ["python", "-m", "pytest", "-q"]), "Spine \u00b7 Tests")
+        self.assertEqual(check.plain_title(root, ["cargo", "clippy"]), "Spine \u00b7 Lint")
+        self.assertEqual(check.plain_title(root, ["node", "x.js"]), "Spine \u00b7 Run")
+        self.assertEqual(check.plain_title(root, ["a"], "Nightly"), "Nightly")
+
+
 class Versions(unittest.TestCase):
     def test_every_file_names_the_same_version(self):
         root = Path(__file__).resolve().parent

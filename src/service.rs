@@ -855,8 +855,9 @@ impl Monitor {
                 id: r.id.clone(),
                 session: r.session.clone(),
                 title: r
-                    .project
+                    .title
                     .clone()
+                    .or_else(|| r.project.clone())
                     .or_else(|| r.task.clone())
                     .or_else(|| r.path.file_stem().map(|s| s.to_string_lossy().into_owned()))
                     .unwrap_or_default(),

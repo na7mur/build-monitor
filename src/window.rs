@@ -369,7 +369,10 @@ fn banner(s: &State) -> (u32, String) {
     let task = &s.view["task"];
     if task.is_object() && s.task.is_some() {
         let colour = task["colour"].as_u64().map_or(gdi::BLUE, |x| x as u32);
-        let job = task["now"].as_str().filter(|x| !x.is_empty());
+        // A to-do list names what is being done now; a build's own step is its command, which is not for the banner.
+        let job = task["now"]
+            .as_str()
+            .filter(|x| !x.is_empty() && task["total"].is_u64());
         let words = match job {
             Some(job) => format!("{} \u{b7} {job}", named(&task["title"])),
             None => named(&task["title"]),
@@ -409,8 +412,6 @@ fn banner(s: &State) -> (u32, String) {
 fn frame(c: &Canvas, s: &State) {
     let w = W as f32;
     c.fill(0.0, 0.0, w, H as f32, 0.0, gdi::BG);
-    let task = &s.view["task"];
-    let accent = task["colour"].as_u64().map(|x| x as u32);
     let (band, words) = banner(s);
     c.fill(0.0, 0.0, w, 22.0, 0.0, band);
     // Dark words on a light band, light words on a dark one.
@@ -422,27 +423,14 @@ fn frame(c: &Canvas, s: &State) {
     };
     c.text((24.0, 11.0), &short(&words, 52), 13.0, ink, true, true);
     c.text((24.0, 36.0), "Spine", 24.0, gdi::TEXT, true, true);
-    match (accent, task["title"].as_str()) {
-        (Some(accent), Some(title)) => {
-            c.fill(94.0, 34.0, 10.0, 10.0, 5.0, accent);
-            c.text(
-                (110.0, 39.0),
-                &short(title, 24),
-                14.0,
-                gdi::TEXT,
-                true,
-                true,
-            );
-        }
-        _ => c.text(
-            (90.0, 39.0),
-            concat!("v", env!("CARGO_PKG_VERSION"), " \u{b7} by nazmur"),
-            13.0,
-            gdi::DIM,
-            false,
-            true,
-        ),
-    }
+    c.text(
+        (90.0, 39.0),
+        concat!("v", env!("CARGO_PKG_VERSION"), " \u{b7} by nazmur"),
+        13.0,
+        gdi::DIM,
+        false,
+        true,
+    );
     for r in targets().into_iter().take(3) {
         if s.mouse.is_some_and(|m| within(m, r)) {
             c.fill(r.0, r.1, r.2, r.3, 8.0, gdi::LINE);

@@ -514,6 +514,28 @@ def doubt(log: Path, command: str) -> str:
     return ""
 
 
+def plain_title(folder: str, command, explicit: str = "") -> str:
+    """What the window calls a run: the project and what is being done, never the raw command."""
+    if explicit:
+        return explicit
+    project = Path(folder).name
+    for manifest, pattern in (("Cargo.toml", r'^name\s*=\s*"([^"]+)"'), ("package.json", r'"name"\s*:\s*"([^"]+)"')):
+        try:
+            found = re.search(pattern, (Path(folder) / manifest).read_text("utf-8", "replace"), re.M)
+        except OSError:
+            continue
+        if found:
+            project = found[1].split("/")[-1]
+            break
+    words = command if isinstance(command, str) else " ".join(command)
+    low = words.lower()
+    kind = ("Tests" if re.search(r"\b(pytest|unittest|tests?|jest|vitest)\b", low)
+            else "Lint" if re.search(r"\b(lint|clippy|ruff|flake8|eslint)\b", low)
+            else "Build" if re.search(r"\b(build|compile|installer|make|msbuild|cmake|pyinstaller)\b", low)
+            else "Run")
+    return f"{project[:1].upper()}{project[1:]} \u00b7 {kind}"
+
+
 def run_watched(folder: str, command: list[str] | str, name: str = "", done: list[str] | None = None,
                 key: str = "", profile: str = "", verify: str = "",
                 partial: str = "", more: bool = False, sticky: str = "",
@@ -523,6 +545,7 @@ def run_watched(folder: str, command: list[str] | str, name: str = "", done: lis
     run_id = secrets.token_hex(8)
     log = DATA / "runs" / f"check-{time.strftime('%Y%m%d-%H%M%S')}-{run_id}.log"
     # The name ties this run to earlier ones like it, so the window can say how long is left.
+    explicit_name = name
     name = name or " ".join([Path(command[0]).stem] + [a for a in command[1:] if a != "-m"])
     here = str(Path(folder).resolve())
     key = key or f"{here}|{name}"
@@ -537,7 +560,8 @@ def run_watched(folder: str, command: list[str] | str, name: str = "", done: lis
         # With a receipt promised, nothing the command prints can end the run early: only its real exit does.
         session = re.sub(r"[^\w-]", "", os.environ.get("CLAUDE_CODE_SESSION_ID", ""))[:80]
         mine = f"[check] session {session}\n" if session else ""
-        out.write(f"[check] run: {name[:60]}\n[check] pid {os.getpid()}\n{mine}[check] receipt\n".encode())
+        shown = f"[check] title {plain_title(here, command, explicit_name)}\n"
+        out.write(f"[check] run: {name[:60]}\n[check] pid {os.getpid()}\n{mine}{shown}[check] receipt\n".encode())
         out.flush()
         started = time.monotonic()
         # shutil.which finds npm.cmd and friends, which Windows will not start by their bare name.

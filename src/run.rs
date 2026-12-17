@@ -387,6 +387,8 @@ pub struct Run {
     pub task: Option<String>,
     /// The Claude session that started it, when check.py was told.
     pub session: String,
+    /// What to call it in plain words, from check.py: "Spine \u{b7} Build", not the command.
+    pub title: Option<String>,
     pub project: Option<String>,
     /// A project's own error patterns (profiles.json).
     pub extra: Vec<regex::Regex>,
@@ -468,6 +470,7 @@ impl Run {
             reopened: false,
             woke: false,
             task: None,
+            title: None,
             project: None,
             extra: vec![],
             last_line: String::new(),
@@ -723,6 +726,10 @@ impl Run {
             if self.session.is_empty() {
                 self.session = cut(id.trim(), 80).to_string();
             }
+            return;
+        }
+        if let Some(words) = line.strip_prefix("[check] title ") {
+            self.title = Some(cut(words.trim(), 60).to_string());
             return;
         }
         self.activity(line);

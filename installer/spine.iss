@@ -115,7 +115,13 @@ begin
   if not FileExists(Exe) then
     exit;
   Exec(Exe, '--stop', '', SW_HIDE, ewWaitUntilTerminated, Code);
-  Sleep(800);
+  // A process takes a moment to let go of its file: give it up to six seconds.
+  for I := 1 to 30 do
+  begin
+    Sleep(200);
+    if not IsRunning then
+      break;
+  end;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -195,8 +201,14 @@ procedure CurStepChanged(Step: TSetupStep);
 var
   Code: Integer;
 begin
+  if Step <> ssPostInstall then
+    exit;
+  // Something may have started the old program again while the files were copied; the new one would
+  // then give way to it.  The new program stops whatever answers before it starts.
+  Exec(ExpandConstant('{app}\spine.exe'), '--stop', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  Sleep(800);
   // A normal install opens Spine from [Run]; only a quiet update starts it here.
-  if (Step = ssPostInstall) and WizardSilent then
+  if WizardSilent then
   begin
     Exec(ExpandConstant('{app}\spine.exe'), '--background', '', SW_HIDE, ewNoWait, Code);
     // An update that closed the window opens it again.
@@ -206,13 +218,40 @@ begin
 end;
 
 function InitializeUninstall: Boolean;
+var
+  Code: Integer;
 begin
   StopSpine;
+  // Removing the program: a copy that still will not quit is ended, or its file would stay behind.
+  if IsRunning then
+  begin
+    Exec(ExpandConstant('{cmd}'), '/c taskkill /f /im spine.exe', '', SW_HIDE, ewWaitUntilTerminated, Code);
+    Sleep(500);
+  end;
   Result := True;
+end;
+
+// The Claude connector is this same program, and Claude may start it again while it is being removed.
+procedure RemoveProgram;
+var
+  Code, I: Integer;
+  Exe: String;
+begin
+  Exe := ExpandConstant('{app}\spine.exe');
+  for I := 1 to 20 do
+  begin
+    if not FileExists(Exe) or DeleteFile(Exe) then
+      break;
+    Exec(ExpandConstant('{cmd}'), '/c taskkill /f /im spine.exe', '', SW_HIDE, ewWaitUntilTerminated, Code);
+    Sleep(300);
+  end;
+  RemoveDir(ExpandConstant('{app}'));
 end;
 
 procedure CurUninstallStepChanged(Step: TUninstallStep);
 begin
+  if Step = usPostUninstall then
+    RemoveProgram;
   if (Step = usPostUninstall) and not UninstallSilent then
     if MsgBox('Also delete your Spine run history, logs and settings?' + #13#10 + #13#10 + 'Choose No to keep them for next time.',
               mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then

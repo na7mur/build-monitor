@@ -823,7 +823,12 @@ fn main_page(c: &Canvas, s: &State) {
     let detail = if !s.online {
         "Press Start Spine below.".to_string()
     } else if state == "running" {
-        let step = run["step"].as_str().unwrap_or("");
+        // A command run through check.py has one step, its command: that belongs to Details, not here.
+        let step = if run["kind"] == "task" {
+            "Running"
+        } else {
+            run["step"].as_str().unwrap_or("")
+        };
         match run["left"].as_f64().filter(|l| *l >= 1.0 && !unknown(run)) {
             Some(left) => format!("{step} \u{b7} {} left", span(left)),
             None => format!(

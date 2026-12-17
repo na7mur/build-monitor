@@ -904,7 +904,12 @@ impl Monitor {
                 let mark = key.bytes().fold(0x811C_9DC5_u32, |h, b| {
                     (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
                 });
-                let title = format!("Spine \u{b7} {} \u{b7} {mark:08x}", clean_names(label));
+                let label = clean_names(label);
+                let title = if label.starts_with("Spine") {
+                    format!("{label} \u{b7} {mark:08x}")
+                } else {
+                    format!("Spine \u{b7} {label} \u{b7} {mark:08x}")
+                };
                 (key, place, title)
             })
             .collect()

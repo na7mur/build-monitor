@@ -15,7 +15,7 @@ function Say($text) {
 }
 try {
     $config = Join-Path $data 'config.json'
-    if (-not $CheckOnly -and -not $Manual -and (Test-Path $config) -and (Get-Content $config -Raw | ConvertFrom-Json).auto_update -eq $false) { return }
+    if (-not $Manual -and (Test-Path $config) -and (Get-Content $config -Raw | ConvertFrom-Json).auto_update -eq $false) { return }
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     $release = Invoke-RestMethod "https://api.github.com/repos/$repo/releases/latest" -Headers @{ 'User-Agent' = 'Spine' } -TimeoutSec 30
     $latest = [version]($release.tag_name.TrimStart('v'))
@@ -25,6 +25,8 @@ try {
         -not $asset.browser_download_url.StartsWith('https://github.com/na7mur/')) {
         Say "Version $latest has no verifiable installer; not updating."; return
     }
+    # Only saying so: nothing is downloaded until the user agrees.
+    if ($CheckOnly) { Say "Version $latest is available."; return }
     $file = Join-Path $data "update\Spine-Setup-$latest.exe"
     New-Item -ItemType Directory -Force (Split-Path $file) | Out-Null
     $ProgressPreference = 'SilentlyContinue'
@@ -43,7 +45,6 @@ try {
         Remove-Item $file
         Say "The download of $latest is not Spine's installer; not run."; return
     }
-    if ($CheckOnly) { Remove-Item $file; Say "Version $latest is available."; return }
     Say "Updating $Current to $latest."
     Start-Process $file -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-'
 } catch {

@@ -385,6 +385,8 @@ pub struct Run {
     pub woke: bool,
     /// The name of a command run through check.py: its own past times give the estimate.
     pub task: Option<String>,
+    /// The Claude session that started it, when check.py was told.
+    pub session: String,
     pub project: Option<String>,
     /// A project's own error patterns (profiles.json).
     pub extra: Vec<regex::Regex>,
@@ -462,6 +464,7 @@ impl Run {
             asserts: vec![],
             quiet: false,
             gave_up: false,
+            session: String::new(),
             reopened: false,
             woke: false,
             task: None,
@@ -711,6 +714,12 @@ impl Run {
             || line.starts_with("FAIL  ")
             || self.own_pattern(line)
             || (line.contains("FullyQualifiedErrorId") && !line.contains("NativeCommandError"));
+        if let Some(id) = line.strip_prefix("[check] session ") {
+            if self.session.is_empty() {
+                self.session = cut(id.trim(), 80).to_string();
+            }
+            return;
+        }
         self.activity(line);
         if let Some(name) = line.strip_prefix("[check] run: ") {
             self.task = Some(cut(name.trim(), 60).replace('|', "/"));

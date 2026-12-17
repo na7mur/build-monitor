@@ -18,11 +18,10 @@ const W: i32 = 440;
 const H: i32 = 654;
 const UPDATE: (f32, f32, f32, f32) = (24.0, 610.0, 392.0, 30.0);
 const TABS: [&str; 4] = ["Main", "Errors", "Details", "Slow"];
-const BUTTONS: [(&str, f32, f32); 4] = [
-    ("Open log", 24.0, 92.0),
-    ("Copy", 124.0, 80.0),
-    ("Free RAM", 212.0, 100.0),
-    ("Stop Spine", 320.0, 96.0),
+const BUTTONS: [(&str, f32, f32); 3] = [
+    ("Open log", 24.0, 124.0),
+    ("Copy", 158.0, 124.0),
+    ("Stop Spine", 292.0, 124.0),
 ];
 /// How many rows of a text page fit.
 const ROWS: usize = 21;
@@ -37,8 +36,6 @@ struct State {
     scroll: usize,
     /// A past run being looked at; empty follows the newest.
     chosen: String,
-    /// Free RAM says what it would do before it does it.
-    asked_ram: bool,
     /// Where the mouse is, while it is over the window.
     mouse: Option<(f32, f32)>,
     /// The Claude session picked in the list; empty shows whichever reported last.
@@ -48,6 +45,11 @@ struct State {
     /// What the last update check said, and whether one is under way.
     update: String,
     updating: bool,
+    /// The one task this window is for; None is the main window.
+    task: Option<String>,
+    /// Since when its task has had nothing to show, and whether the window should now close itself.
+    over: Option<std::time::Instant>,
+    close: bool,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -89,12 +91,60 @@ fn view_of(port: u16, chosen: &str) -> Option<Value> {
     ask(port, "GET", &path).and_then(|b| serde_json::from_str(&b).ok())
 }
 
-fn poll(data: PathBuf) {
+/// What one task's window shows.
+fn task_of(port: u16, key: &str) -> Option<Value> {
+    let path = format!("/task?key={}", key.replace(' ', "%20"));
+    ask(port, "GET", &path).and_then(|b| serde_json::from_str(&b).ok())
+}
+
+/// A finished task's window leaves after three minutes, a quiet or vanished one after fifteen; a failure stays.
+fn linger(state: &str) -> Option<u64> {
+    match state {
+        "active" | "failed" => None,
+        "done" => Some(180),
+        _ => Some(900),
+    }
+}
+
+fn poll(data: PathBuf, task: Option<String>) {
+    // Seconds in a row without an answer, and when a restart was last tried.
+    let (mut lost, mut tried) = (0u32, 0u32);
     loop {
         let chosen = with_state(|s| s.chosen.clone()).unwrap_or_default();
-        let view = view_of(port(&data), &chosen);
+        let view = match &task {
+            Some(key) if chosen.is_empty() => task_of(port(&data), key),
+            _ => view_of(port(&data), &chosen),
+        };
+        // The monitor went away by itself (a crash): bring it back.  Stop leaves a mark and is left alone.
+        lost = if view.is_some() { 0 } else { lost + 1 };
+        tried = tried.saturating_sub(1);
+        if lost >= 5 && tried == 0 && !data.join("stopped").exists() {
+            tried = 60;
+            start_spine(&data);
+        }
         with_state(|s| {
             s.online = view.is_some();
+            if let (Some(key), Some(v)) = (&task, &view) {
+                let state = v["task"]["state"].as_str().unwrap_or("");
+                match linger(state).filter(|_| s.chosen.is_empty()) {
+                    Some(wait) => {
+                        if s.over
+                            .get_or_insert_with(std::time::Instant::now)
+                            .elapsed()
+                            .as_secs()
+                            >= wait
+                        {
+                            let _ = ask(
+                                port(&data),
+                                "POST",
+                                &format!("/task/done?key={}", key.replace(' ', "%20")),
+                            );
+                            s.close = true;
+                        }
+                    }
+                    None => s.over = None,
+                }
+            }
             // The user may have moved on while this was being fetched.
             if let Some(v) = view.filter(|_| s.chosen == chosen) {
                 s.view = v;
@@ -293,15 +343,33 @@ fn hot(s: &State, x: f32, y: f32) -> bool {
 fn frame(c: &Canvas, s: &State) {
     let w = W as f32;
     c.fill(0.0, 0.0, w, H as f32, 0.0, gdi::BG);
+    let task = &s.view["task"];
+    let accent = task["colour"].as_u64().map(|x| x as u32);
+    if let Some(accent) = accent {
+        c.fill(0.0, 0.0, w, 6.0, 0.0, accent);
+    }
     c.text((24.0, 28.0), "Spine", 24.0, gdi::TEXT, true, true);
-    c.text(
-        (90.0, 31.0),
-        concat!("v", env!("CARGO_PKG_VERSION"), " \u{b7} by nazmur"),
-        13.0,
-        gdi::DIM,
-        false,
-        true,
-    );
+    match (accent, task["title"].as_str()) {
+        (Some(accent), Some(title)) => {
+            c.fill(94.0, 26.0, 10.0, 10.0, 5.0, accent);
+            c.text(
+                (110.0, 31.0),
+                &short(title, 24),
+                14.0,
+                gdi::TEXT,
+                true,
+                true,
+            );
+        }
+        _ => c.text(
+            (90.0, 31.0),
+            concat!("v", env!("CARGO_PKG_VERSION"), " \u{b7} by nazmur"),
+            13.0,
+            gdi::DIM,
+            false,
+            true,
+        ),
+    }
     for r in targets().into_iter().take(3) {
         if s.mouse.is_some_and(|m| within(m, r)) {
             c.fill(r.0, r.1, r.2, r.3, 8.0, gdi::LINE);
@@ -339,7 +407,9 @@ fn frame(c: &Canvas, s: &State) {
         .into_iter()
         .find(|c| c.0 == s.session)
         .map(|c| c.1);
-    let session = if s.session.is_empty() {
+    let session = if s.task.is_some() {
+        "This window follows one task".to_string()
+    } else if s.session.is_empty() {
         "Claude session: latest".to_string()
     } else {
         picked.unwrap_or_else(|| "That session has closed".to_string())
@@ -382,7 +452,9 @@ fn frame(c: &Canvas, s: &State) {
         10.0,
         if over { gdi::LINE } else { gdi::CARD },
     );
-    let words = if s.update.is_empty() {
+    let words = if let Some(found) = offered(s) {
+        format!("{found} Press to update.")
+    } else if s.update.is_empty() {
         concat!(
             "Check for updates \u{b7} you have ",
             env!("CARGO_PKG_VERSION")
@@ -436,6 +508,78 @@ fn frame(c: &Canvas, s: &State) {
     } else if !s.chosen.is_empty() {
         let note = "An earlier run. \u{203a} goes back to the newest.";
         c.text((w / 2.0, 550.0), note, 12.0, gdi::DIM, false, false);
+    }
+}
+
+/// The newer version on offer, as the updater words it, until the user takes it.
+fn offered(s: &State) -> Option<String> {
+    if s.updating {
+        return None;
+    }
+    let from_monitor = s.view["update"].as_str().filter(|_| s.update.is_empty());
+    from_monitor
+        .or_else(|| Some(s.update.as_str()).filter(|u| u.ends_with("is available.")))
+        .map(str::to_string)
+}
+
+/// Everything Claude is doing: one bar for all of it, and a small one for each task.
+fn overview(c: &Canvas, tasks: &[Value]) {
+    let w = W as f32;
+    let shown: Vec<&Value> = tasks.iter().take(3).collect();
+    c.fill(
+        24.0,
+        118.0,
+        w - 48.0,
+        58.0 + shown.len() as f32 * 20.0,
+        14.0,
+        gdi::CARD,
+    );
+    let (mut done, mut total, mut active) = (0u64, 0u64, 0);
+    let mut sum = 0.0;
+    for t in tasks {
+        active += u32::from(t["state"] == "active");
+        done += t["done"].as_u64().unwrap_or(0);
+        total += t["total"].as_u64().unwrap_or(0);
+        sum += t["percent"].as_f64().unwrap_or(0.0);
+    }
+    // To-do steps when there are any; otherwise the builds' own figures.
+    let percent = if total > 0 {
+        100.0 * done as f64 / total as f64
+    } else {
+        sum / tasks.len().max(1) as f64
+    } as f32;
+    c.text((42.0, 136.0), "All tasks", 14.0, gdi::TEXT, true, true);
+    let words = if total > 0 {
+        format!("{active} working \u{b7} {done} of {total} steps")
+    } else {
+        format!("{active} working")
+    };
+    c.text_right((w - 42.0, 136.0), &words, 13.0, gdi::DIM);
+    bar(c, 150.0, percent, gdi::BLUE);
+    for (i, t) in shown.iter().enumerate() {
+        let y = 178.0 + i as f32 * 20.0;
+        let colour = t["colour"].as_u64().unwrap_or(0) as u32;
+        c.fill(42.0, y - 4.0, 8.0, 8.0, 4.0, colour);
+        let title = t["title"]
+            .as_str()
+            .filter(|x| !x.is_empty())
+            .unwrap_or("Claude");
+        c.text((58.0, y), &short(title, 26), 13.0, gdi::TEXT, false, true);
+        let part = t["percent"].as_f64().unwrap_or(0.0) as f32;
+        c.fill(250.0, y - 3.0, 100.0, 6.0, 3.0, gdi::TRACK);
+        if part > 0.0 {
+            let ink = if t["state"] == "failed" {
+                gdi::RED
+            } else {
+                colour
+            };
+            c.fill(250.0, y - 3.0, part.clamp(6.0, 100.0), 6.0, 3.0, ink);
+        }
+        let figure = match (t["done"].as_u64(), t["total"].as_u64()) {
+            (Some(d), Some(n)) => format!("{d}/{n}"),
+            _ => format!("{}%", part.round()),
+        };
+        c.text_right((w - 42.0, y), &figure, 12.0, gdi::DIM);
     }
 }
 
@@ -512,7 +656,18 @@ fn main_page(c: &Canvas, s: &State) {
     // A picked session without a to-do list says so, rather than showing another session's.
     let waiting = !s.session.is_empty() && !job.is_object();
     let shows_job = (job.is_object() || waiting) && s.chosen.is_empty() && s.online;
-    if shows_job && job.is_object() {
+    let tasks = s.view["tasks"].as_array().map_or(0, Vec::len);
+    let several =
+        s.task.is_none() && s.session.is_empty() && s.chosen.is_empty() && s.online && tasks >= 2;
+    if several {
+        overview(
+            c,
+            s.view["tasks"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
+        );
+    } else if shows_job && job.is_object() {
         job_card(c, job);
     } else if shows_job {
         c.fill(24.0, 118.0, w - 48.0, 96.0, 14.0, gdi::CARD);
@@ -525,7 +680,24 @@ fn main_page(c: &Canvas, s: &State) {
             false,
         );
     }
-    let top = if shows_job { 224.0 } else { 118.0 };
+    let tasks = s.view["tasks"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    // The main window with several things going on shows them all.
+    let all = s.task.is_none()
+        && s.session.is_empty()
+        && s.chosen.is_empty()
+        && s.online
+        && tasks.len() >= 2;
+    let shows_job = shows_job && !all;
+    let top = if all {
+        186.0 + tasks.len().min(3) as f32 * 20.0
+    } else if shows_job {
+        224.0
+    } else {
+        118.0
+    };
     let run = &s.view["run"];
     let state = run["state"].as_str().unwrap_or("");
     let (tone, title) = match state {
@@ -646,7 +818,7 @@ fn main_page(c: &Canvas, s: &State) {
         .iter()
         .filter(|x| x["state"] != "done" || x["seconds"].as_f64().unwrap_or(0.0) >= 1.0)
         .collect();
-    let room = if shows_job { 4 } else { 9 };
+    let room = if all || shows_job { 4 } else { 9 };
     for item in shown.iter().skip(shown.len().saturating_sub(room)) {
         let kind = item["state"].as_str().unwrap_or("");
         let colour = match kind {
@@ -817,8 +989,6 @@ fn pop_out() {
 
 fn press(window: HANDLE, s: &mut State, x: f32, y: f32) {
     let port = port(&s.data);
-    let confirmed = s.asked_ram;
-    s.asked_ram = false;
     s.said.clear();
     let w = W as f32;
     let at = (x, y);
@@ -849,14 +1019,14 @@ fn press(window: HANDLE, s: &mut State, x: f32, y: f32) {
         s.tab = (((x - 24.0) / 99.0).max(0.0) as usize).min(TABS.len() - 1);
         s.scroll = 0;
     } else if within(at, PICKER) {
-        s.menu = true;
+        s.menu = s.task.is_none();
     } else if within(at, PIN) {
         s.pinned = !s.pinned;
         gdi::stay_on_top(window, s.pinned);
     } else if within(at, POPOUT) {
         pop_out();
     } else if within(at, UPDATE) {
-        check_for_updates(s);
+        update_button(s);
     } else if (566.0..600.0).contains(&y) {
         match BUTTONS
             .iter()
@@ -887,7 +1057,6 @@ fn press(window: HANDLE, s: &mut State, x: f32, y: f32) {
                 }
                 .into();
             }
-            Some("Free RAM") => free_ram(s, port, confirmed),
             Some("Stop Spine") if s.online => {
                 let _ = ask(port, "POST", "/quit");
                 s.online = false;
@@ -947,8 +1116,9 @@ fn say_update(words: String, done: bool) {
     });
 }
 
-/// Looks for a newer version and installs it quietly, waiting while a build is being watched.
-fn check_for_updates(s: &mut State) {
+/// The first press looks; a press on an offer installs it, waiting while a build is being watched.  Nothing is
+/// ever downloaded or installed without that second press.
+fn update_button(s: &mut State) {
     if s.updating {
         return;
     }
@@ -961,46 +1131,23 @@ fn check_for_updates(s: &mut State) {
         s.update = "This copy was not installed, so it does not update itself.".into();
         return;
     }
+    let install = offered(s).is_some();
     s.update = "Checking\u{2026}".into();
     s.updating = true;
     let data = s.data.clone();
     std::thread::spawn(move || {
-        while busy(&data) {
-            // Only say what is there; never install over a running build.
-            let found = updater(&script, true);
-            if !found.ends_with("is available.") {
-                return say_update(found, true);
-            }
-            say_update(format!("{found} Installing when the build ends."), false);
+        if !install {
+            return say_update(updater(&script, true), true);
+        }
+        if busy(&data) {
+            say_update("Installing when the build ends.".into(), false);
             while busy(&data) {
                 std::thread::sleep(Duration::from_secs(10));
             }
         }
-        say_update(
-            "Looking, and installing if there is something newer\u{2026}".into(),
-            false,
-        );
+        say_update("Installing the update\u{2026}".into(), false);
         say_update(updater(&script, false), true);
     });
-}
-
-/// The first press says what would be freed; the second does it.  Nothing is ever closed.
-fn free_ram(s: &mut State, port: u16, confirmed: bool) {
-    let method = if confirmed { "POST" } else { "GET" };
-    let answer: Value = ask(port, method, "/ram")
-        .and_then(|b| serde_json::from_str(&b).ok())
-        .unwrap_or_default();
-    s.said = if confirmed {
-        format!(
-            "{} MB more is free; nothing was closed",
-            answer["freed_mb"].as_u64().unwrap_or(0)
-        )
-    } else {
-        s.asked_ram = true;
-        let programs = answer["programs"].as_array().map_or(0, Vec::len);
-        let mb = answer["mb"].as_u64().unwrap_or(0);
-        format!("{programs} idle programs hold {mb} MB. Press again to free it.")
-    };
 }
 
 unsafe extern "system" fn handle(window: HANDLE, message: u32, wp: usize, lp: isize) -> isize {
@@ -1032,6 +1179,9 @@ unsafe extern "system" fn handle(window: HANDLE, message: u32, wp: usize, lp: is
                 )
             };
             redraw();
+            if with_state(|s| s.close) == Some(true) {
+                gdi::close(window);
+            }
         }
         0x0201 => {
             with_state(|s| {
@@ -1097,8 +1247,13 @@ unsafe extern "system" fn handle(window: HANDLE, message: u32, wp: usize, lp: is
 }
 
 /// Shows the window, or brings the open one forward.
-pub fn run(data: PathBuf, another: bool) {
-    if !another && gdi::focus("SpineWindow") {
+pub fn run(data: PathBuf, another: bool, task: Option<String>) {
+    // A task's window is named for it, so a second monitor start never makes two.
+    let title = task
+        .as_ref()
+        .map_or("Spine".to_string(), |k| format!("Spine \u{b7} {k}"));
+    let exists = task.is_some() || !another;
+    if exists && gdi::focus_quietly("SpineWindow", &title, task.is_none()) {
         return;
     }
     let scale = gdi::start();
@@ -1111,22 +1266,26 @@ pub fn run(data: PathBuf, another: bool) {
         tab: 0,
         scroll: 0,
         chosen: String::new(),
-        asked_ram: false,
         mouse: None,
         session: String::new(),
         menu: false,
         pinned: false,
         update: String::new(),
         updating: false,
+        task: task.clone(),
+        over: None,
+        close: false,
     });
-    std::thread::spawn(move || poll(data));
+    let place = task.as_ref().map(|_| gdi::count("SpineWindow"));
+    std::thread::spawn(move || poll(data, task));
     let shape = gdi::Shape {
         class: "SpineWindow",
-        title: "Spine",
+        title: &title,
         width: W,
         height: H,
         bare: false,
         beside: if another { 1 } else { 0 },
+        tile: place,
     };
     gdi::run(&shape, scale, handle);
 }

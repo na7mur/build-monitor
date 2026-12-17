@@ -91,7 +91,6 @@ extern "system" {
     ) -> i32;
     fn GetProcessIoCounters(h: HANDLE, io: *mut IOCOUNTERS) -> i32;
     fn K32GetProcessMemoryInfo(h: HANDLE, m: *mut MEMCOUNTERS, cb: u32) -> i32;
-    fn K32EmptyWorkingSet(h: HANDLE) -> i32;
     fn GlobalMemoryStatusEx(m: *mut MEMSTATUS) -> i32;
     fn GetSystemTimes(idle: *mut FILETIME, kernel: *mut FILETIME, user: *mut FILETIME) -> i32;
     fn GetCurrentProcess() -> HANDLE;
@@ -122,10 +121,7 @@ extern "system" {
 }
 
 #[link(name = "user32")]
-extern "system" {
-    fn GetForegroundWindow() -> HANDLE;
-    fn GetWindowThreadProcessId(w: HANDLE, pid: *mut u32) -> u32;
-}
+extern "system" {}
 
 const EPOCH: f64 = 11_644_473_600.0;
 
@@ -246,13 +242,6 @@ impl Process {
         unsafe { GetExitCodeProcess(self.0 as _, &mut code) != 0 && code == 259 }
     }
 
-    /// Only what trimming needs: set quota and query.
-    pub fn trimmable(pid: u32) -> Option<Self> {
-        // SAFETY: no pointers.
-        let h = unsafe { OpenProcess(0x0100 | 0x0400, 0, pid) };
-        (!h.is_null()).then(|| Self(h))
-    }
-
     pub fn usage(&self) -> Usage {
         let mut t = [FILETIME::default(); 4];
         let [c, e, k, u] = &mut t;
@@ -302,11 +291,6 @@ impl Process {
         let wide = unsafe { std::slice::from_raw_parts(text.buffer, text.length as usize / 2) };
         String::from_utf16_lossy(wide)
     }
-
-    pub fn empty_working_set(&self) -> bool {
-        // SAFETY: the handle was opened with the quota right.
-        unsafe { K32EmptyWorkingSet(self.0) != 0 }
-    }
 }
 
 /// (busy, total) processor seconds since boot.
@@ -339,31 +323,4 @@ pub fn lower_priority() {
     let me = unsafe { GetCurrentProcess() };
     // SAFETY: changes only this process's priority class.
     unsafe { SetPriorityClass(me, 0x4000) };
-}
-
-pub fn foreground_pid() -> u32 {
-    // SAFETY: no arguments.
-    let window = unsafe { GetForegroundWindow() };
-    let mut pid = 0;
-    // SAFETY: pid is live; a null window leaves it 0.
-    unsafe { GetWindowThreadProcessId(window, &mut pid) };
-    pid
-}
-
-#[cfg(test)]
-mod tests {
-    /// Free RAM's one action, on a process of our own only.
-    #[test]
-    fn trimming_a_process_leaves_it_running() {
-        let mut child = std::process::Command::new("ping")
-            .args(["-n", "5", "127.0.0.1"])
-            .stdout(std::process::Stdio::null())
-            .spawn()
-            .expect("ping");
-        let trimmed = super::Process::trimmable(child.id()).is_some_and(|p| p.empty_working_set());
-        let alive = child.try_wait().expect("wait").is_none();
-        let _ = child.kill();
-        let _ = child.wait();
-        assert!(trimmed && alive);
-    }
 }

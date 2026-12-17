@@ -89,8 +89,7 @@ Put these in `%LOCALAPPDATA%\Spine` (all optional, see `examples/`):
 
 - `profiles.json`: per project: `name`, `folder` (part of its log path), `logs`, `errors` (extra patterns that mean
   failure), `steps` (in order) and `junit` (a test report it writes).
-- `config.json`: `github_repo` (follow its GitHub Actions runs, needs a signed-in `gh`), `keep_running` (programs
-  the Free RAM button must leave alone) and `hide_words`.
+- `config.json`: `github_repo` (follow its GitHub Actions runs, needs a signed-in `gh`), and `hide_words`.
 
 It uses port 8765. If another program holds that, it takes the next free one and `check.py` and the connector find it
 by themselves. `port` in `config.json` or `SPINE_PORT` picks another, and `SPINE_DATA` moves the data folder.
@@ -150,7 +149,6 @@ cargo build --release
 
 - Windows only.
 - Logs and history stay in `%LOCALAPPDATA%\Spine`. Your Windows user name is hidden in what is shown and saved.
-- **Free RAM** asks idle programs to give memory back. It closes nothing.
 - Reaching it from another machine is not supported: it only listens on your own PC.
 
 ## Licence

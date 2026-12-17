@@ -10,11 +10,11 @@ mod claude;
 mod jobs;
 mod mcp;
 mod procs;
-mod ram;
 mod service;
+mod tasks;
 mod window;
 
-use monitor_core::text::{self, clean, now};
+use monitor_core::text::{self, now};
 use monitor_core::{re, win};
 use serde_json::json;
 use service::{Monitor, Paths, Shared};
@@ -177,26 +177,25 @@ fn serve(mut stream: TcpStream, shared: &Shared, port: u16, started: f64) -> std
         ("GET", "/errors/latest") => shared.lock().latest_error(),
         ("GET", "/slow") => shared.lock().slow(),
         ("GET", "/view") => shared.lock().view(&value),
+        ("GET", "/task") => shared.lock().task_view(&value),
+        ("POST", "/task/done") => {
+            shared.lock().windows.ended(&value);
+            json!({"ok": true})
+        }
         ("GET", "/health") => {
             json!({"ok": true, "app": "spine", "version": env!("CARGO_PKG_VERSION"), "uptime": text::round(now() - started)})
-        }
-        ("GET", "/ram") => {
-            let keep = shared.lock().config.keep_running.clone();
-            clean(ram::plan(&keep))
         }
         ("GET", "/help") => json!({
             "GET /status": "state, step, percent, seconds left, alerts, this run's problems",
             "GET /errors/latest": "last failure: reason, next step, key lines, log path",
             "GET /runs": "recent runs", "GET /slow": "what is slow now and usual step times",
             "GET /view?run=ID": "everything the window shows", "GET /events": "live stream of /status",
-            "GET /health": "is it up", "GET /ram": "what Free RAM would ask (changes nothing)",
+            "GET /health": "is it up",
             "wrap any command": "python check.py run --in FOLDER -- COMMAND",
         }),
-        ("POST", "/ram") => {
-            let keep = shared.lock().config.keep_running.clone();
-            ram::free(&keep)
-        }
         ("POST", "/quit") => {
+            // Stopped on purpose: open windows must not start it again.
+            let _ = std::fs::write(shared.lock().paths.data.join("stopped"), "");
             reply(&mut stream, "200 OK", "application/json", b"{\"ok\":true}")?;
             std::process::exit(0);
         }
@@ -251,14 +250,36 @@ fn update_loop(shared: &Shared) {
             wait = 600;
             continue;
         }
-        let _ = Command::new("powershell")
+        let silent = shared.lock().config.silent_updates;
+        let mut command = Command::new("powershell");
+        command
             .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
             .arg(&script)
             .args(["-Current", env!("CARGO_PKG_VERSION")])
             // A PowerShell 7 parent's module list breaks Windows PowerShell: let it use its own.
             .env_remove("PSModulePath")
-            .creation_flags(0x0800_0000)
-            .status();
+            .creation_flags(0x0800_0000);
+        if !silent {
+            command.arg("-CheckOnly");
+        }
+        if let Ok(done) = command.output() {
+            let said = String::from_utf8_lossy(&done.stdout);
+            let found = said
+                .lines()
+                .map(str::trim)
+                .find(|l| l.ends_with("is available."));
+            if let Some(found) = found.filter(|_| !silent) {
+                let found = found.to_string();
+                let new = shared.lock().update.replace(found.clone()) != Some(found.clone());
+                if new {
+                    service::toast(
+                        "Spine update",
+                        &format!("{found} Open Spine to install it."),
+                    );
+                    shared.push();
+                }
+            }
+        }
         wait = 4 * 3600;
     }
 }
@@ -304,7 +325,12 @@ fn main() {
         return;
     }
     if wanted("--window") {
-        window::run(data_folder(), wanted("--new"));
+        let task = args
+            .iter()
+            .position(|a| a == "--task")
+            .and_then(|i| args.get(i + 1))
+            .cloned();
+        window::run(data_folder(), wanted("--new"), task);
         return;
     }
     win::lower_priority();
@@ -372,6 +398,7 @@ fn main() {
     };
     let _ = std::fs::create_dir_all(&data);
     let _ = std::fs::write(data.join("port"), port.to_string());
+    let _ = std::fs::remove_file(data.join("stopped"));
     let log = data.join("service.log");
     let _ = std::fs::create_dir_all(&data);
     // Never die silently, and never put a crash box on the screen.
@@ -382,7 +409,10 @@ fn main() {
         monitor_core::incidents::append(&log, &format!("{} {info}\n", text::stamp_minute(now())));
     }));
     let demo = std::env::var("SPINE_DEMO").is_ok_and(|v| !v.is_empty());
-    let shared = Shared::new(Monitor::new(Paths { data }, !wanted("--quiet"), demo));
+    let mut monitor = Monitor::new(Paths { data }, !wanted("--quiet"), demo);
+    // Never from a test or a side copy on a chosen port: those must not put windows on the screen.
+    monitor.auto_windows = !demo && !wanted("--quiet") && fixed.is_none();
+    let shared = Shared::new(monitor);
     let worker = Arc::clone(&shared);
     std::thread::spawn(move || service::run_loop(worker));
     if !demo {

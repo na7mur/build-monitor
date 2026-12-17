@@ -1,6 +1,6 @@
 ; Spine. Copyright (c) 2026 Red CodeK, part of Spine. All rights reserved.
 ; Proprietary: no copying, redistribution, derivative works or AI training without written permission. See LICENSE.
-#define Version "0.6.2"
+#define Version "0.7.0"
 #define Brand "Red CodeK"
 
 [Setup]
@@ -44,7 +44,7 @@ RestartApplications=no
 ; One page, one button: everything is set up and nothing is asked.
 WizardReady=Spine
 ReadyLabel1=by nazmur
-ReadyLabel2b=Press Install. Spine starts with Windows, keeps itself up to date and connects itself to Claude if Claude is on this PC.
+ReadyLabel2b=Press Install. Spine starts with Windows, tells you when there is an update and connects itself to Claude if Claude is on this PC.
 ButtonInstall=&Install
 
 [Files]
@@ -147,7 +147,7 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Exe: String;
 begin
-  WindowWasOpen := FindWindowByClassName('SpineWindow') <> 0;
+  WindowWasOpen := FindWindowByWindowName('Spine') <> 0;
   StopSpine;
   // Whatever still holds it, a running program can be renamed: the install never stops on it.
   Exe := ExpandConstant('{app}\spine.exe');

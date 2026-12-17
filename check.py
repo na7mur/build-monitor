@@ -535,7 +535,9 @@ def run_watched(folder: str, command: list[str] | str, name: str = "", done: lis
     save_checkpoint(key, entry)
     with open(log, "xb") as out, open(log.with_suffix(".err"), "wb") as err:
         # With a receipt promised, nothing the command prints can end the run early: only its real exit does.
-        out.write(f"[check] run: {name[:60]}\n[check] pid {os.getpid()}\n[check] receipt\n".encode())
+        session = re.sub(r"[^\w-]", "", os.environ.get("CLAUDE_CODE_SESSION_ID", ""))[:80]
+        mine = f"[check] session {session}\n" if session else ""
+        out.write(f"[check] run: {name[:60]}\n[check] pid {os.getpid()}\n{mine}[check] receipt\n".encode())
         out.flush()
         started = time.monotonic()
         # shutil.which finds npm.cmd and friends, which Windows will not start by their bare name.

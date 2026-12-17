@@ -110,6 +110,8 @@ extern "system" {
     fn ReleaseCapture() -> i32;
     fn DestroyWindow(w: HANDLE) -> i32;
     fn FindWindowW(class: *const u16, title: *const u16) -> HANDLE;
+    fn FindWindowExW(parent: HANDLE, after: HANDLE, class: *const u16, title: *const u16)
+        -> HANDLE;
     fn IsIconic(w: HANDLE) -> i32;
     fn ShowWindow(w: HANDLE, cmd: i32) -> i32;
     fn SetForegroundWindow(w: HANDLE) -> i32;
@@ -398,15 +400,17 @@ pub fn paint(window: HANDLE, w: i32, h: i32, k: f32, draw: impl FnOnce(&Canvas))
     }
 }
 
-pub struct Shape {
+pub struct Shape<'a> {
     pub class: &'static str,
-    pub title: &'static str,
+    pub title: &'a str,
     pub width: i32,
     pub height: i32,
     /// Without a Windows title bar, with rounded corners.
     pub bare: bool,
     /// Placed this many window-widths right of centre, so a second window sits beside the first.
     pub beside: i32,
+    /// A task's window: shown without taking the keyboard, in this place along the right edge.
+    pub tile: Option<i32>,
 }
 
 /// Creates the window, centred, and runs its messages until it closes.
@@ -430,7 +434,10 @@ pub fn run(shape: &Shape, k: f32, handle: Proc) {
             name: class.as_ptr(),
         };
         RegisterClassW(&window_class);
-        let style: u32 = if shape.bare { 0x9002_0000 } else { 0x10CA_0000 };
+        let mut style: u32 = if shape.bare { 0x9002_0000 } else { 0x10CA_0000 };
+        if shape.tile.is_some() {
+            style &= !0x1000_0000; // not visible yet: shown below without activating
+        }
         let mut r = RECT {
             left: 0,
             top: 0,
@@ -450,6 +457,16 @@ pub fn run(shape: &Shape, k: f32, handle: Proc) {
         let x = (x + shape.beside * (width + 8))
             .min(GetSystemMetrics(0) - width)
             .max(0);
+        let (x, y) = match shape.tile {
+            Some(place) => {
+                let across = (GetSystemMetrics(0) / (width + 8)).max(1);
+                (
+                    (GetSystemMetrics(0) - (place % across + 1) * (width + 8)).max(0),
+                    40 + (place / across) * 60,
+                )
+            }
+            None => (x, y),
+        };
         let window = CreateWindowExW(
             0x0004_0000,
             class.as_ptr(),
@@ -479,6 +496,9 @@ pub fn run(shape: &Shape, k: f32, handle: Proc) {
             let on: i32 = 1;
             DwmSetWindowAttribute(window, 20, (&on as *const i32).cast(), 4);
         }
+        if shape.tile.is_some() {
+            ShowWindow(window, 4); // SW_SHOWNOACTIVATE
+        }
         SetTimer(window, 1, 16, std::ptr::null());
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
@@ -502,19 +522,21 @@ pub fn drag(window: HANDLE) {
     }
 }
 
-/// Brings an open window of this class forward.  False when there is none.
-pub fn focus(class: &str) -> bool {
-    let class = wide(class);
+/// True when a window of this class and name is open; with `raise` it is also brought forward.
+pub fn focus_quietly(class: &str, title: &str, raise: bool) -> bool {
+    let (class, title) = (wide(class), wide(title));
     // SAFETY: a live, terminated string; the handle is only passed back to Windows.
     unsafe {
-        let window = FindWindowW(class.as_ptr(), std::ptr::null());
+        let window = FindWindowW(class.as_ptr(), title.as_ptr());
         if window.is_null() {
             return false;
         }
-        if IsIconic(window) != 0 {
-            ShowWindow(window, 9);
+        if raise {
+            if IsIconic(window) != 0 {
+                ShowWindow(window, 9);
+            }
+            SetForegroundWindow(window);
         }
-        SetForegroundWindow(window);
         true
     }
 }
@@ -551,6 +573,29 @@ pub fn shut(class: &str) {
             std::thread::sleep(std::time::Duration::from_millis(150));
         }
     }
+}
+
+/// How many windows of this class are open.
+pub fn count(class: &str) -> i32 {
+    let class = wide(class);
+    let mut found = 0;
+    // SAFETY: a live, terminated string; each call walks on from the last window found.
+    unsafe {
+        let mut window = std::ptr::null_mut();
+        while found < 16 {
+            window = FindWindowExW(
+                std::ptr::null_mut(),
+                window,
+                class.as_ptr(),
+                std::ptr::null(),
+            );
+            if window.is_null() {
+                break;
+            }
+            found += 1;
+        }
+    }
+    found
 }
 
 /// Keeps the window above the others, or lets it go behind them again.

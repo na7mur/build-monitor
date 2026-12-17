@@ -50,7 +50,6 @@ td{padding:2px 0;overflow-wrap:anywhere}td+td{text-align:right;color:var(--dim);
   <button id="bLog"><kbd>L</kbd>Open log</button>
   <button id="bCopy"><kbd>C</kbd>Copy</button>
   <button id="bSlow" data-view="report"><kbd>R</kbd>Slow report</button>
-  <button id="bRam"><kbd>F</kbd>Free RAM</button>
   <button id="bQuit"><kbd>Q</kbd>Close</button>
   <button id="bStop" title="Ends the background program">Stop monitor</button>
   <span class="dim" id="note">connecting…</span>
@@ -58,7 +57,6 @@ td{padding:2px 0;overflow-wrap:anywhere}td+td{text-align:right;color:var(--dim);
 <div class="row" style="margin-bottom:10px"><select id="picker" title="Run history"></select></div>
 <div class="card" id="head"></div>
 <div class="card" id="problems"></div>
-<div class="card" id="ram" hidden></div>
 <div data-page="main">
   <div class="card" id="now"></div>
   <div class="card" id="steps"></div>
@@ -232,24 +230,6 @@ async function copy() {
   catch { show("errors"); say("Copy blocked here"); }
 }
 const openFile = what => data?.run && post(`/open/${what}?run=${encodeURIComponent(data.run.id)}`).then(r => say(r.ok ? "Opened in Notepad" : "Log file is gone"));
-async function askRam() {
-  const box = $("ram");
-  box.hidden = false; fill("ram", el("h2", "", "FREE RAM"), el("div", "dim", "Looking for idle programs…"));
-  const plan = await (await fetch("/ram")).json();
-  const yes = el("button", "on", `Free it (${plan.programs.length} programs)`), no = el("button", "", "Cancel"), buttons = el("div", "row");
-  no.onclick = () => box.hidden = true;
-  yes.onclick = async () => {
-    fill("ram", el("h2", "", "FREE RAM"), el("div", "dim", "Working…"));
-    const r = await post("/ram");
-    const close = el("button", "", "Close"); close.onclick = () => box.hidden = true;
-    fill("ram", el("h2", "", "FREE RAM"), el("div", "green", `✓ Done: ${r.freed_mb} MB more is free (${r.before_mb} MB before, ${r.after_mb} MB now). ${r.trimmed} programs were asked; none were closed.`), close);
-  };
-  buttons.append(yes, no);
-  fill("ram", el("h2", "", "FREE RAM"),
-    el("div", "", `These idle programs hold ${plan.mb} MB. They stay open; Windows takes back memory they are not using, and they fetch it again when you use them. Builds, tests and busy programs are left alone.`),
-    pre(plan.programs.map(p => `${String(p.mb).padStart(6)} MB  ${p.name}`)), buttons);
-}
-$("bRam").onclick = askRam;
 document.querySelectorAll("[data-view]").forEach(b => b.onclick = () => show(b.dataset.view));
 $("picker").onchange = e => { chosen = e.target.value; e.target.blur(); refresh(); };
 $("bLog").onclick = () => openFile("log");
@@ -261,7 +241,7 @@ $("bGh").onclick = () => post("/github?id=" + encodeURIComponent($("gh").value.t
 document.addEventListener("keydown", e => {
   if (e.ctrlKey || e.metaKey || e.altKey || ["INPUT", "SELECT"].includes(e.target.tagName)) return;
   const k = e.key.toLowerCase();
-  const act = {m: () => show("main"), d: () => show("details"), e: () => show("errors"), l: () => openFile("log"), c: copy, r: () => show("report"), f: askRam, q: () => window.close()}[k];
+  const act = {m: () => show("main"), d: () => show("details"), e: () => show("errors"), l: () => openFile("log"), c: copy, r: () => show("report"), q: () => window.close()}[k];
   if (act) { e.preventDefault(); act(); }
 });
 if (!query.has("shot")) new EventSource("/events").onmessage = refresh;   // shot: one still picture

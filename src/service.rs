@@ -3,6 +3,7 @@
 //! What runs are being watched, what looks wrong, and what the API says.
 use crate::jobs::Jobs;
 use crate::procs::{Sample, Watcher};
+use crate::tasks::{self, RunFacts, Windows};
 use monitor_core::history::{read_text, History};
 use monitor_core::incidents::{append, Incidents};
 use monitor_core::run::{Problem, Run, State as RunState};
@@ -66,8 +67,10 @@ fn modified(path: &Path) -> Option<f64> {
 pub struct Config {
     /// "owner/name": follow that repository's GitHub Actions runs (needs the gh tool, signed in).
     pub github_repo: String,
-    /// Program names Free RAM must leave alone.
-    pub keep_running: Vec<String>,
+    /// A window for each task, opened by itself.  On unless "auto_windows" is false.
+    pub auto_windows: bool,
+    /// Install updates without asking.  Off unless "update_without_asking" is true.
+    pub silent_updates: bool,
 }
 
 fn load_config(data: &Path) -> Config {
@@ -76,17 +79,13 @@ fn load_config(data: &Path) -> Config {
         .unwrap_or_default();
     let repo = v["github_repo"].as_str().unwrap_or("").to_string();
     Config {
+        auto_windows: v["auto_windows"].as_bool().unwrap_or(true),
+        silent_updates: v["update_without_asking"].as_bool().unwrap_or(false),
         github_repo: if repo.split('/').count() == 2 && !repo.starts_with('-') {
             repo
         } else {
             String::new()
         },
-        keep_running: v["keep_running"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|x| x.as_str().map(str::to_lowercase))
-            .collect(),
     }
 }
 
@@ -211,6 +210,11 @@ pub struct Monitor {
     pub config: Config,
     pub jobs: Jobs,
     tidied: f64,
+    pub windows: Windows,
+    /// Task windows open by themselves; off for demos, tests and side copies.
+    pub auto_windows: bool,
+    /// What the update check found, waiting for the user's yes.
+    pub update: Option<String>,
 }
 
 pub struct Shared {
@@ -270,7 +274,15 @@ impl Monitor {
         let history = History::load(&paths.data.join("history.json"), true);
         let config = load_config(&paths.data);
         let jobs = Jobs::load(&paths.data);
+        let windows = Windows::new(
+            read_text(&paths.data.join("windows-closed.json"))
+                .and_then(|t| serde_json::from_str(&t).ok())
+                .unwrap_or_default(),
+        );
         Monitor {
+            windows,
+            auto_windows: false,
+            update: None,
             incidents: Incidents::load(&paths.data),
             paths,
             history,
@@ -807,6 +819,72 @@ impl Monitor {
         }
     }
 
+    // ---- tasks and their windows --------------------------------------------
+    pub fn tasks(&self) -> Vec<Value> {
+        let at = now();
+        let facts: Vec<RunFacts> = self
+            .runs
+            .values()
+            .filter(|r| !r.quiet && (r.state == RunState::Running || at - r.last_output < 600.0))
+            .map(|r| RunFacts {
+                id: r.id.clone(),
+                session: r.session.clone(),
+                title: r
+                    .project
+                    .clone()
+                    .or_else(|| r.task.clone())
+                    .or_else(|| r.path.file_stem().map(|s| s.to_string_lossy().into_owned()))
+                    .unwrap_or_default(),
+                running: r.state == RunState::Running,
+                state: r.state.name(),
+                percent: r.snapshot(&self.history, at)["percent"]
+                    .as_f64()
+                    .unwrap_or(0.0),
+                elapsed: at - r.created,
+                step: r.current_stage(),
+                last: r.last_output,
+            })
+            .collect();
+        tasks::list(&facts, &self.jobs.view(at), at)
+    }
+
+    /// The tasks whose windows should open now.
+    fn open_windows(&mut self) -> Vec<String> {
+        if !self.auto_windows || !self.config.auto_windows {
+            return vec![];
+        }
+        let tasks = self.tasks();
+        let before = self.windows.closed.len();
+        let fresh = self.windows.tick(&tasks, now());
+        if self.windows.closed.len() != before {
+            let _ = std::fs::write(
+                self.paths.data.join("windows-closed.json"),
+                json!(self.windows.closed).to_string(),
+            );
+        }
+        fresh
+    }
+
+    /// Everything one task's window shows; asking is also how the window says it is still there.
+    pub fn task_view(&mut self, key: &str) -> Value {
+        self.windows.seen(key, now());
+        let task = self.tasks().into_iter().find(|t| t["key"] == key);
+        let run = task
+            .as_ref()
+            .and_then(|t| t["run"].as_str())
+            .unwrap_or("")
+            .to_string();
+        let mut view = self.view(&run);
+        if run.is_empty() {
+            view["run"] = Value::Null;
+        }
+        if let Some(jobs) = view["jobs"].as_array_mut() {
+            jobs.retain(|j| j["session"] == key);
+        }
+        view["task"] = task.unwrap_or(Value::Null);
+        view
+    }
+
     // ---- what the API says --------------------------------------------------
     fn shown(&self) -> Option<String> {
         self.active().or_else(|| {
@@ -983,11 +1061,13 @@ impl Monitor {
             .map(|v| (*v).clone())
             .collect();
         let history = self.history_list();
+        let tasks = self.tasks();
+        let update = self.update.clone();
         clean(
             json!({"run": data, "history": history, "incidents": incidents, "other_incidents": others,
                      "alerts": status["alerts"], "unlogged": status["unlogged"], "processes": status["processes"],
                      "pc": status["pc"], "github": self.github.shown, "sessions": self.jobs.sessions(now()), "jobs": self.jobs.view(now()),
-                     "github_repo": !self.config.github_repo.is_empty()}),
+                     "github_repo": !self.config.github_repo.is_empty(), "tasks": tasks, "update": update}),
         )
     }
 
@@ -1207,6 +1287,12 @@ pub fn run_loop(shared: Arc<Shared>) {
                 m.check(sample);
                 next_sample = at + if quick { 3.0 } else { 10.0 };
                 changed = true;
+            }
+            let fresh = shared.lock().open_windows();
+            for key in fresh {
+                if let Ok(exe) = std::env::current_exe() {
+                    let _ = Command::new(exe).args(["--window", "--task", &key]).spawn();
+                }
             }
             changed
         }));

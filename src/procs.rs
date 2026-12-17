@@ -111,28 +111,6 @@ impl Watcher {
         }
     }
 
-    pub fn name_of(&self, pid: u32) -> String {
-        self.info
-            .get(&pid)
-            .map_or(String::new(), |e| e.name.to_lowercase())
-    }
-
-    /// Lower-case names of programs that used the processor since the last look.
-    pub fn busy_names(&self) -> HashSet<String> {
-        self.info
-            .values()
-            .filter(|e| e.dcpu > 0.05)
-            .map(|e| e.name.to_lowercase())
-            .collect()
-    }
-
-    pub fn everything(&self) -> Vec<(u32, String, u64)> {
-        self.info
-            .iter()
-            .map(|(&pid, e)| (pid, e.name.clone(), e.rss))
-            .collect()
-    }
-
     pub fn sample(&mut self) -> Sample {
         let at = now();
         let gap = (at - self.last).max(0.5);

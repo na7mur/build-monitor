@@ -46,12 +46,73 @@ impl Jobs {
             .ok()
             .and_then(|t| serde_json::from_str::<Vec<f64>>(&t).ok())
             .unwrap_or_default();
-        Jobs {
+        let mut jobs = Jobs {
             path,
             jobs: vec![],
             open: vec![],
             took,
+        };
+        jobs.restore();
+        jobs
+    }
+
+    /// The to-do lists as they were: a restart or an update must not wipe the bars.
+    fn restore(&mut self) {
+        let kept: Vec<Value> = std::fs::read_to_string(self.open_file())
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+        for job in kept.iter().take(8) {
+            let steps = job["steps"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|s| {
+                    Some(Step {
+                        name: s[0].as_str()?.to_string(),
+                        state: state(s[1].as_str()?),
+                        started: s[2].as_f64(),
+                        seconds: s[3].as_f64(),
+                    })
+                })
+                .collect();
+            self.jobs.push(Job {
+                session: job["s"].as_str().unwrap_or("").to_string(),
+                title: job["t"].as_str().unwrap_or("").to_string(),
+                steps,
+                updated: job["at"].as_f64().unwrap_or(0.0),
+            });
         }
+    }
+
+    fn open_file(&self) -> PathBuf {
+        self.path.with_file_name("jobs-open.json")
+    }
+
+    fn keep(&self) {
+        if self.path.as_os_str().is_empty() {
+            return;
+        }
+        let jobs: Vec<Value> = self
+            .jobs
+            .iter()
+            .map(|j| {
+                let steps: Vec<Value> = j
+                    .steps
+                    .iter()
+                    .map(|s| {
+                        let code = match s.state {
+                            "done" => "c",
+                            "now" => "i",
+                            _ => "p",
+                        };
+                        json!([s.name, code, s.started, s.seconds])
+                    })
+                    .collect();
+                json!({"s": j.session, "t": j.title, "at": j.updated, "steps": steps})
+            })
+            .collect();
+        let _ = std::fs::write(self.open_file(), json!(jobs).to_string());
     }
 
     /// Takes one report: {"s": session, "t": title, "steps": [[name, "p" | "i" | "c"], ...]}.
@@ -112,6 +173,7 @@ impl Jobs {
             self.took.drain(..extra);
             let _ = std::fs::write(&self.path, json!(self.took).to_string());
         }
+        self.keep();
         true
     }
 
@@ -172,7 +234,7 @@ impl Jobs {
                     .map(|s| json!({"name": s.name, "state": s.state, "seconds": s.seconds.map(f64::round)}))
                     .collect();
                 Some(json!({
-                    "session": j.session, "title": j.title, "done": done, "total": total, "left": left,
+                    "session": j.session, "title": j.title, "done": done, "total": total, "left": left, "age": age.round(),
                     "percent": (100.0 * (done as f64 + part) / total as f64).round(),
                     "current": current.map(|s| s.name.clone()), "steps": steps,
                 }))
@@ -202,5 +264,20 @@ mod tests {
         assert_eq!(view[0]["left"], 120.0);
         assert_eq!(view[0]["current"], "two");
         assert!(!jobs.report("not json", 161.0));
+    }
+
+    #[test]
+    fn lists_come_back_after_a_restart() {
+        let dir = std::env::temp_dir().join(format!("spine-jobs-{}", std::process::id()));
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let mut jobs = Jobs::load(&dir);
+        assert!(jobs.report(
+            r#"{"s":"a","t":"demo","steps":[["one","c"],["two","i"]]}"#,
+            100.0
+        ));
+        let again = Jobs::load(&dir).view(101.0);
+        assert_eq!(again[0]["done"], 1);
+        assert_eq!(again[0]["current"], "two");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

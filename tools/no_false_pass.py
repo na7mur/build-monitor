@@ -66,6 +66,10 @@ def swallow(name, test):
 
 
 def main():
+    try:
+        import pytest  # noqa: F401
+    except ImportError:
+        sys.exit("pytest is not installed for this Python: run this with one that has it.")
     exe = sys.argv[1] if len(sys.argv) > 1 else str(ROOT / "target" / "release" / "spine.exe")
     server = subprocess.Popen([exe, "--background", "--quiet"], env=env)
     results = []

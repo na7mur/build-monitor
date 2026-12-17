@@ -290,9 +290,9 @@ fn rows(s: &State) -> Vec<(String, u32, bool)> {
 fn targets() -> Vec<(f32, f32, f32, f32)> {
     let w = W as f32;
     let mut all = vec![
-        (w - 160.0, 16.0, 58.0, 26.0),
-        (w - 86.0, 14.0, 32.0, 30.0),
-        (w - 50.0, 14.0, 32.0, 30.0),
+        (w - 160.0, 24.0, 58.0, 24.0),
+        (w - 86.0, 22.0, 32.0, 26.0),
+        (w - 50.0, 22.0, 32.0, 26.0),
     ];
     all.extend((0..TABS.len()).map(|i| (24.0 + i as f32 * 99.0, 50.0, 95.0, 28.0)));
     all.extend([PICKER, PIN, POPOUT, UPDATE]);
@@ -355,21 +355,72 @@ fn hot(s: &State, x: f32, y: f32) -> bool {
     })
 }
 
+/// The banner at the top: which session or task this window watches, and which job.
+fn banner(s: &State) -> (u32, String) {
+    if !s.online {
+        return (gdi::LINE, "Spine is not running".to_string());
+    }
+    let named = |v: &Value| {
+        v.as_str()
+            .filter(|x| !x.is_empty())
+            .unwrap_or("Claude")
+            .to_string()
+    };
+    let task = &s.view["task"];
+    if task.is_object() && s.task.is_some() {
+        let colour = task["colour"].as_u64().map_or(gdi::BLUE, |x| x as u32);
+        let job = task["now"].as_str().filter(|x| !x.is_empty());
+        let words = match job {
+            Some(job) => format!("{} \u{b7} {job}", named(&task["title"])),
+            None => named(&task["title"]),
+        };
+        return (colour, words);
+    }
+    let job = job_of(s);
+    let id = if s.session.is_empty() {
+        job["session"].as_str().unwrap_or("")
+    } else {
+        s.session.as_str()
+    };
+    let session = s.view["sessions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|x| x["id"] == id)
+        .map(|x| named(&x["title"]));
+    let what = if job.is_object() {
+        named(&job["title"])
+    } else {
+        "no to-do list yet".to_string()
+    };
+    let words = match session {
+        Some(name) => format!("{name} \u{b7} {what}"),
+        None if job.is_object() => what,
+        None => "Following whichever Claude session reports".to_string(),
+    };
+    (gdi::BLUE, words)
+}
+
 /// Title, history arrows, tabs and the bottom buttons: the same on every page.
 fn frame(c: &Canvas, s: &State) {
     let w = W as f32;
     c.fill(0.0, 0.0, w, H as f32, 0.0, gdi::BG);
     let task = &s.view["task"];
     let accent = task["colour"].as_u64().map(|x| x as u32);
-    if let Some(accent) = accent {
-        c.fill(0.0, 0.0, w, 6.0, 0.0, accent);
-    }
-    c.text((24.0, 28.0), "Spine", 24.0, gdi::TEXT, true, true);
+    let (band, words) = banner(s);
+    c.fill(0.0, 0.0, w, 22.0, 0.0, band);
+    let ink = if band == gdi::LINE {
+        gdi::TEXT
+    } else {
+        gdi::BG
+    };
+    c.text((24.0, 11.0), &short(&words, 52), 13.0, ink, true, true);
+    c.text((24.0, 36.0), "Spine", 24.0, gdi::TEXT, true, true);
     match (accent, task["title"].as_str()) {
         (Some(accent), Some(title)) => {
-            c.fill(94.0, 26.0, 10.0, 10.0, 5.0, accent);
+            c.fill(94.0, 34.0, 10.0, 10.0, 5.0, accent);
             c.text(
-                (110.0, 31.0),
+                (110.0, 39.0),
                 &short(title, 24),
                 14.0,
                 gdi::TEXT,
@@ -378,7 +429,7 @@ fn frame(c: &Canvas, s: &State) {
             );
         }
         _ => c.text(
-            (90.0, 31.0),
+            (90.0, 39.0),
             concat!("v", env!("CARGO_PKG_VERSION"), " \u{b7} by nazmur"),
             13.0,
             gdi::DIM,
@@ -391,14 +442,14 @@ fn frame(c: &Canvas, s: &State) {
             c.fill(r.0, r.1, r.2, r.3, 8.0, gdi::LINE);
         }
     }
-    c.text_right((w - 104.0, 30.0), "Web \u{2197}", 13.0, gdi::DIM);
-    c.text((w - 70.0, 28.0), "\u{2039}", 26.0, gdi::TEXT, false, false);
+    c.text_right((w - 104.0, 38.0), "Web \u{2197}", 13.0, gdi::DIM);
+    c.text((w - 70.0, 36.0), "\u{2039}", 26.0, gdi::TEXT, false, false);
     let newer = if s.chosen.is_empty() {
         gdi::LINE
     } else {
         gdi::TEXT
     };
-    c.text((w - 34.0, 28.0), "\u{203a}", 26.0, newer, false, false);
+    c.text((w - 34.0, 36.0), "\u{203a}", 26.0, newer, false, false);
     for (i, name) in TABS.iter().enumerate() {
         let x = 24.0 + i as f32 * 99.0;
         let on = i == s.tab;
@@ -1059,7 +1110,7 @@ fn press(window: HANDLE, s: &mut State, x: f32, y: f32) {
         {
             s.session = id;
         }
-    } else if y < 46.0 {
+    } else if (22.0..46.0).contains(&y) {
         if x > w - 52.0 {
             step_history(s, false);
         } else if x > w - 90.0 {

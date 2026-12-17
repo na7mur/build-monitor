@@ -129,7 +129,7 @@ def wait(minutes: float) -> int:
         error, stalls, ended = marks()
         done = {k: v for k, v in ended.items() if k not in first[2]}
         # A withdrawn report leaves an older error (or none) as the latest: that is not news.
-        if error[0] and error[0] != first[0][0] and error[1] >= first[0][1]:
+        if error[0] and error != first[0] and error[1] >= first[0][1]:
             found = ask("/errors/latest")["error"]
             print("\n".join([f"ERROR in {found.get('step')}: {found['reason']}", f"NEXT: {found.get('next')}"]
                             + found.get("lines", []) + [f"log: {found['log']}"]))

@@ -445,7 +445,9 @@ impl Mcp {
             std::thread::sleep(Duration::from_secs(2));
             let (_, _, new_stalls, new_running, newest) = look();
             // A withdrawn report makes an older error the latest one: that is not news.
-            if newest["id"] != latest["id"] && newest["time"].as_str() >= latest["time"].as_str() {
+            let told = |e: &Value| (e["id"].clone(), e["time"].clone());
+            if told(&newest) != told(&latest) && newest["time"].as_str() >= latest["time"].as_str()
+            {
                 return woke("error", self.failure(&newest));
             }
             let finished = self

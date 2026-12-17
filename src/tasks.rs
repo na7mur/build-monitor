@@ -30,6 +30,41 @@ pub struct RunFacts {
     pub last: f64,
 }
 
+/// Running, ten minutes past its last word, or two hours when it failed: a failure waits to be seen.
+pub fn shown(r: &RunFacts, now: f64) -> bool {
+    let failed = r.state == "stopped" || r.state == "unsure";
+    r.running || now - r.last < if failed { 7200.0 } else { 600.0 }
+}
+
+/// No two tasks on screen share a colour, and a task keeps the one it got.
+pub fn assign(tasks: &mut [Value], given: &mut Vec<(String, u32)>) {
+    let keys: Vec<String> = tasks
+        .iter()
+        .filter_map(|t| t["key"].as_str().map(str::to_string))
+        .collect();
+    for (task, key) in tasks.iter_mut().zip(&keys) {
+        let had = given.iter().find(|g| &g.0 == key).map(|g| g.1);
+        let found = had.unwrap_or_else(|| {
+            let taken: Vec<u32> = given
+                .iter()
+                .filter(|g| keys.contains(&g.0))
+                .map(|g| g.1)
+                .collect();
+            let first = colour(key);
+            let at = COLOURS.iter().position(|c| *c == first).unwrap_or(0);
+            let free = (0..COLOURS.len())
+                .map(|i| COLOURS[(at + i) % COLOURS.len()])
+                .find(|c| !taken.contains(c))
+                .unwrap_or(first);
+            given.push((key.clone(), free));
+            free
+        });
+        task["colour"] = json!(found);
+    }
+    let extra = given.len().saturating_sub(100);
+    given.drain(..extra);
+}
+
 /// The same task always gets the same colour.
 pub fn colour(key: &str) -> u32 {
     let hash = key.bytes().fold(0x811C_9DC5_u32, |h, b| {
@@ -57,8 +92,8 @@ pub fn list(runs: &[RunFacts], jobs: &Value, now: f64) -> Vec<Value> {
             job["total"].as_u64().unwrap_or(0),
         );
         let age = job["age"].as_f64().unwrap_or(0.0);
-        let run = newest(session).filter(|r| r.running || now - r.last < 600.0);
-        let building = run.is_some_and(|r| r.running);
+        let run = newest(session).filter(|r| shown(r, now));
+        let building = run.is_some_and(|r| r.running && r.elapsed >= BRIEF);
         let failed = run.is_some_and(|r| r.state == "stopped" || r.state == "unsure");
         let working = done < total && age < 600.0 && total >= 2;
         let state = if building || working {
@@ -95,7 +130,7 @@ pub fn list(runs: &[RunFacts], jobs: &Value, now: f64) -> Vec<Value> {
         if claimed.contains(key.as_str()) || !seen.insert(key.clone()) {
             continue;
         }
-        if !r.running && now - r.last >= 600.0 {
+        if !shown(r, now) {
             continue;
         }
         let state = match r.state {
@@ -136,6 +171,8 @@ const GONE: f64 = 6.0;
 #[derive(Default)]
 pub struct Windows {
     live: HashMap<String, f64>,
+    /// The place along the screen each window took.
+    places: HashMap<String, usize>,
     pub closed: Vec<String>,
     ticked: f64,
     since: f64,
@@ -157,10 +194,11 @@ impl Windows {
     /// The window closed itself, its task being over: new work may open one again.
     pub fn ended(&mut self, key: &str) {
         self.live.remove(key);
+        self.places.remove(key);
     }
 
-    /// The tasks to open windows for now.
-    pub fn tick(&mut self, tasks: &[Value], now: f64) -> Vec<String> {
+    /// The tasks to open windows for now, each with a free place, and whether `closed` gained one.
+    pub fn tick(&mut self, tasks: &[Value], now: f64) -> (Vec<(String, usize)>, bool) {
         // After a sleep or a stall nobody has had a chance to ask: that closes nothing.
         if now - self.ticked > GONE {
             self.live.values_mut().for_each(|at| *at = (*at).max(now));
@@ -175,22 +213,29 @@ impl Windows {
             .filter(|(_, at)| now - **at > GONE)
             .map(|(k, _)| k.clone())
             .collect();
+        let changed = !gone.is_empty();
         for key in gone {
-            self.live.remove(&key);
+            self.ended(&key);
             self.closed.push(key);
         }
         let extra = self.closed.len().saturating_sub(200);
         self.closed.drain(..extra);
         // Windows that outlived a restart get a moment to say so.
         if now - self.since < 8.0 {
-            return vec![];
+            return (vec![], changed);
         }
         let open: HashSet<String> = self.live.keys().cloned().collect();
         let fresh = to_open(tasks, &open, &self.closed);
-        for key in &fresh {
+        let mut out = vec![];
+        for key in fresh {
+            let place = (0..)
+                .find(|i| !self.places.values().any(|p| p == i))
+                .unwrap_or(0);
+            self.places.insert(key.clone(), place);
             self.live.insert(key.clone(), now + 15.0); // time to start
+            out.push((key, place));
         }
-        fresh
+        (out, changed)
     }
 }
 
@@ -246,25 +291,37 @@ mod tests {
         let next = to_open(&tasks, &open, &["t1".to_string()]);
         assert_eq!(next, ["t2", "t3", "t4"]);
         assert_eq!(colour("t0"), colour("t0"));
+        let mut many: Vec<Value> = (0..6).map(|i| json!({"key": format!("t{i}")})).collect();
+        let mut given = vec![];
+        assign(&mut many, &mut given);
+        let used: HashSet<u64> = many.iter().filter_map(|t| t["colour"].as_u64()).collect();
+        assert_eq!(used.len(), 6, "all different");
+        let first = many[3]["colour"].clone();
+        many.reverse();
+        assign(&mut many, &mut given);
+        assert_eq!(many[2]["colour"], first, "and kept");
     }
 
     #[test]
     fn a_window_that_stops_asking_was_closed_but_a_sleeping_pc_closes_nothing() {
         let tasks = [json!({"key": "a", "state": "active"})];
         let mut w = Windows::default();
-        assert!(w.tick(&tasks, 100.0).is_empty(), "not right after starting");
-        assert_eq!(w.tick(&tasks, 109.0), ["a"]);
+        assert!(
+            w.tick(&tasks, 100.0).0.is_empty(),
+            "not right after starting"
+        );
+        assert_eq!(w.tick(&tasks, 109.0).0, [("a".to_string(), 0)]);
         w.seen("a", 112.0);
-        assert!(w.tick(&tasks, 114.0).is_empty());
-        assert!(w.tick(&tasks, 9000.0).is_empty());
+        assert!(w.tick(&tasks, 114.0).0.is_empty());
+        assert!(w.tick(&tasks, 9000.0).0.is_empty());
         assert!(w.closed.is_empty(), "the PC slept");
         for at in [9002.0, 9004.0, 9006.0, 9008.0] {
-            assert!(w.tick(&tasks, at).is_empty());
+            assert!(w.tick(&tasks, at).0.is_empty());
         }
         assert_eq!(w.closed, ["a"]);
         w.ended("a");
         assert!(
-            w.tick(&tasks, 9010.0).is_empty(),
+            w.tick(&tasks, 9010.0).0.is_empty(),
             "closed by the user stays closed"
         );
     }

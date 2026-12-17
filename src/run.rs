@@ -501,7 +501,12 @@ impl Run {
         if self.out.offset < before.0 || self.err.offset < before.1 {
             self.gave_up = false;
         }
-        if self.gave_up && (self.out.offset > before.0 || self.err.offset > before.1) {
+        let grew = self.out.offset > before.0 || self.err.offset > before.1;
+        // Any growth is the run speaking, a progress line with no end of line included.
+        if grew && !self.backlog {
+            self.last_output = now;
+        }
+        if self.gave_up && grew {
             self.gave_up = false;
             self.reopened = true;
             self.woke = true;

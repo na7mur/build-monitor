@@ -3,7 +3,7 @@
 **Spine by nazmur**: a lightweight build watcher that lets you and your AI see progress, catch the first error
 instantly, and find slow spots without reading logs.
 
-**[Download the latest release](../../releases/latest)** · Windows · no administrator rights · updates itself
+**[Download the latest release](../../releases/latest)** · Windows · no administrator rights · tells you about updates
 
 ![Spine's window](docs/window.png)
 
@@ -17,7 +17,7 @@ It also gives AI coding tools such as Claude a cheap way to know what happened, 
 
 1. Download `Spine-Setup.exe` from the [latest release](../../releases/latest) and run it. It installs for your user only,
    with no administrator rights, and closes a running copy by itself.
-2. Press **Install**. That is all: Spine opens, starts with Windows, keeps itself up to date, and connects itself to
+2. Press **Install**. That is all: Spine opens, starts with Windows, tells you when there is an update, and connects itself to
    Claude if Claude is on this PC. In the desktop app, ordinary chats (any plan) can then ask it about your builds after a
    restart of the app; in Claude Code you also get the line and panel above the chat box. The connector is built into
    `spine.exe`, so nothing else needs installing.
@@ -43,10 +43,16 @@ time left judged from earlier steps. It needs **Connect Claude**, and no AI call
 
 ## Updates
 
-The window has a **Check for updates** button. An installed Spine also updates itself: a minute after it starts, then every few hours, it asks GitHub for the latest release, checks
-the installer against the SHA-256 GitHub publishes, and installs it quietly, never during a build. Nothing about your PC
-is sent. To turn it off, put `{"auto_update": false}` in `%LOCALAPPDATA%\Spine\config.json`. The zip version does not
-update itself.
+The window has a **Check for updates** button. An installed Spine also looks by itself: a minute after it starts,
+then every few hours, it asks GitHub for the latest release. When there is a newer one it says so and installs it only
+when you press. Nothing about your PC is sent. In `%LOCALAPPDATA%\Spine\config.json`, `{"auto_update": false}` stops
+the checks and `{"update_without_asking": true}` installs without asking. The zip version does not update itself.
+
+## A window for each task
+
+When Claude works on something (a to-do list or a watched build), Spine opens a small window for it, in its own colour,
+up to four at once, without taking your keyboard. Close one and that task gets no more. A finished one leaves after a
+few minutes; a failed one stays. `{"auto_windows": false}` in the same file turns them off.
 
 ## Use it with any project
 

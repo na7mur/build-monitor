@@ -48,7 +48,7 @@ struct State {
     /// The one task this window is for; None is the main window.
     task: Option<String>,
     /// Since when its task has had nothing to show, and whether the window should now close itself.
-    over: Option<std::time::Instant>,
+    over: Option<(u64, std::time::Instant)>,
     close: bool,
 }
 
@@ -112,8 +112,21 @@ fn poll(data: PathBuf, task: Option<String>) {
     loop {
         let chosen = with_state(|s| s.chosen.clone()).unwrap_or_default();
         let view = match &task {
-            Some(key) if chosen.is_empty() => task_of(port(&data), key),
-            _ => view_of(port(&data), &chosen),
+            Some(key) => {
+                // Also asked while an earlier run is shown: it is how the monitor knows the window is here.
+                let own = task_of(port(&data), key);
+                match own {
+                    Some(own) if !chosen.is_empty() => {
+                        view_of(port(&data), &chosen).map(|mut v| {
+                            v["task"] = own["task"].clone();
+                            v["history"] = own["history"].clone();
+                            v
+                        })
+                    }
+                    own => own,
+                }
+            }
+            None => view_of(port(&data), &chosen),
         };
         // The monitor went away by itself (a crash): bring it back.  Stop leaves a mark and is left alone.
         lost = if view.is_some() { 0 } else { lost + 1 };
@@ -128,12 +141,13 @@ fn poll(data: PathBuf, task: Option<String>) {
                 let state = v["task"]["state"].as_str().unwrap_or("");
                 match linger(state).filter(|_| s.chosen.is_empty()) {
                     Some(wait) => {
-                        if s.over
-                            .get_or_insert_with(std::time::Instant::now)
-                            .elapsed()
-                            .as_secs()
-                            >= wait
-                        {
+                        // A new kind of rest starts its own wait.
+                        let since = match s.over {
+                            Some((w, at)) if w == wait => at,
+                            _ => std::time::Instant::now(),
+                        };
+                        s.over = Some((wait, since));
+                        if since.elapsed().as_secs() >= wait {
                             let _ = ask(
                                 port(&data),
                                 "POST",
@@ -551,11 +565,16 @@ fn overview(c: &Canvas, tasks: &[Value]) {
         total += t["total"].as_u64().unwrap_or(0);
         sum += t["percent"].as_f64().unwrap_or(0.0);
     }
-    // To-do steps when there are any; otherwise the builds' own figures.
-    let percent = if total > 0 {
-        100.0 * done as f64 / total as f64
-    } else {
+    // What is being worked on counts, builds and to-do lists alike; with nothing going, everything does.
+    let working: Vec<f64> = tasks
+        .iter()
+        .filter(|t| t["state"] == "active")
+        .map(|t| t["percent"].as_f64().unwrap_or(0.0))
+        .collect();
+    let percent = if working.is_empty() {
         sum / tasks.len().max(1) as f64
+    } else {
+        working.iter().sum::<f64>() / working.len() as f64
     } as f32;
     c.text((42.0, 136.0), "All tasks", 14.0, gdi::TEXT, true, true);
     let words = if total > 0 {
@@ -1075,6 +1094,9 @@ fn press(window: HANDLE, s: &mut State, x: f32, y: f32) {
             .find(|b| x >= b.1 && x <= b.1 + b.2)
             .map(|b| b.0)
         {
+            Some("Open log") if s.task.is_some() && s.view["run"].is_null() => {
+                s.said = "This task has no log yet".into();
+            }
             Some("Open log") => {
                 let id = s.view["run"]["id"]
                     .as_str()
@@ -1289,11 +1311,14 @@ unsafe extern "system" fn handle(window: HANDLE, message: u32, wp: usize, lp: is
 }
 
 /// Shows the window, or brings the open one forward.
-pub fn run(data: PathBuf, another: bool, task: Option<String>) {
+pub fn run(data: PathBuf, another: bool, task: Option<(String, i32, Option<String>)>) {
     // A task's window is named for it, so a second monitor start never makes two.
-    let title = task
-        .as_ref()
-        .map_or("Spine".to_string(), |k| format!("Spine \u{b7} {k}"));
+    let title = task.as_ref().map_or("Spine".to_string(), |(key, _, name)| {
+        name.clone()
+            .unwrap_or_else(|| format!("Spine \u{b7} {key}"))
+    });
+    let place = task.as_ref().map(|t| t.1);
+    let task = task.map(|t| t.0);
     let exists = task.is_some() || !another;
     if exists && gdi::focus_quietly("SpineWindow", &title, task.is_none()) {
         return;
@@ -1318,7 +1343,6 @@ pub fn run(data: PathBuf, another: bool, task: Option<String>) {
         over: None,
         close: false,
     });
-    let place = task.as_ref().map(|_| gdi::count("SpineWindow"));
     std::thread::spawn(move || poll(data, task));
     let shape = gdi::Shape {
         class: "SpineWindow",

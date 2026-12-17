@@ -2,6 +2,7 @@
   "auto_update": true,
   "port": 8765,
   "github_repo": "your-name/your-repo",
-  "keep_running": ["my-video-editor.exe"],
+  "auto_windows": true,
+  "update_without_asking": false,
   "hide_words": ["MySecretProject"]
 }

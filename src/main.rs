@@ -157,7 +157,12 @@ fn serve(mut stream: TcpStream, shared: &Shared, port: u16, started: f64) -> std
     let (method, target) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
     // Only this PC, by this name: stops another website from reading the API through DNS tricks.
     let ours = host == format!("127.0.0.1:{port}") || host == format!("localhost:{port}");
-    if !complete || hosts != 1 || foreign || !ours || (method == "POST" && !marked) {
+    if !complete
+        || hosts != 1
+        || foreign
+        || !ours
+        || ((method == "POST" || target.starts_with("/task")) && !marked)
+    {
         return reply(&mut stream, "403 Forbidden", "text/plain", b"no");
     }
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
@@ -330,7 +335,18 @@ fn main() {
             .position(|a| a == "--task")
             .and_then(|i| args.get(i + 1))
             .cloned();
-        window::run(data_folder(), wanted("--new"), task);
+        let after = |flag: &str| {
+            args.iter()
+                .position(|a| a == flag)
+                .and_then(|i| args.get(i + 1))
+        };
+        let place = after("--place").and_then(|p| p.parse().ok()).unwrap_or(0);
+        let name = after("--name").cloned();
+        window::run(
+            data_folder(),
+            wanted("--new"),
+            task.map(|t| (t, place, name)),
+        );
         return;
     }
     win::lower_priority();

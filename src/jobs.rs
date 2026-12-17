@@ -3,7 +3,7 @@
 
 //! Overall progress: the to-do list of each Claude session, as the status line mod reports it.  No model is involved.
 
-use monitor_core::text::{cut, median};
+use monitor_core::text::{clean_names, cut, median};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -130,7 +130,7 @@ impl Jobs {
             .iter()
             .take(60)
             .filter_map(|item| {
-                let name = cut(item[0].as_str()?, 80).to_string();
+                let name = clean_names(cut(item[0].as_str()?, 80));
                 let state = state(item[1].as_str()?);
                 let before = old
                     .as_ref()
@@ -157,7 +157,7 @@ impl Jobs {
             })
             .collect();
         if !steps.is_empty() {
-            let title = cut(v["t"].as_str().unwrap_or(""), 60).to_string();
+            let title = clean_names(cut(v["t"].as_str().unwrap_or(""), 60));
             self.jobs.push(Job {
                 session: session.to_string(),
                 title,

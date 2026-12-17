@@ -180,6 +180,22 @@ fn tidy(data: &Path) {
     }
 }
 
+/// How far a run is, for its bar: a finished one is full, a broken one shows the steps it got through.
+fn progress(run: &Value) -> f64 {
+    match run["state"].as_str() {
+        Some("passed") => 100.0,
+        Some("running") => run["percent"].as_f64().unwrap_or(0.0),
+        _ => {
+            let steps = run["steps"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let done = steps.iter().filter(|s| s["state"] == "done").count();
+            100.0 * done as f64 / steps.len().max(1) as f64
+        }
+    }
+}
+
 const GAVE_UP: &str = "The run stopped without saying it finished (closed, killed or crashed).";
 
 #[derive(Default)]
@@ -211,6 +227,7 @@ pub struct Monitor {
     pub jobs: Jobs,
     tidied: f64,
     pub windows: Windows,
+    colours: Vec<(String, u32)>,
     /// Task windows open by themselves; off for demos, tests and side copies.
     pub auto_windows: bool,
     /// What the update check found, waiting for the user's yes.
@@ -281,6 +298,7 @@ impl Monitor {
         );
         Monitor {
             windows,
+            colours: vec![],
             auto_windows: false,
             update: None,
             incidents: Incidents::load(&paths.data),
@@ -820,12 +838,12 @@ impl Monitor {
     }
 
     // ---- tasks and their windows --------------------------------------------
-    pub fn tasks(&self) -> Vec<Value> {
+    pub fn tasks(&mut self) -> Vec<Value> {
         let at = now();
         let facts: Vec<RunFacts> = self
             .runs
             .values()
-            .filter(|r| !r.quiet && (r.state == RunState::Running || at - r.last_output < 600.0))
+            .filter(|r| !r.quiet && (r.state == RunState::Running || at - r.last_output < 7200.0))
             .map(|r| RunFacts {
                 id: r.id.clone(),
                 session: r.session.clone(),
@@ -836,33 +854,49 @@ impl Monitor {
                     .or_else(|| r.path.file_stem().map(|s| s.to_string_lossy().into_owned()))
                     .unwrap_or_default(),
                 running: r.state == RunState::Running,
-                state: r.state.name(),
-                percent: r.snapshot(&self.history, at)["percent"]
-                    .as_f64()
-                    .unwrap_or(0.0),
+                // A run that went quiet with an error reported did not just end.
+                state: if r.state == RunState::Ended && self.incidents.failed(&r.id) {
+                    "stopped"
+                } else {
+                    r.state.name()
+                },
+                percent: progress(&r.snapshot(&self.history, at)),
                 elapsed: at - r.created,
                 step: r.current_stage(),
                 last: r.last_output,
             })
             .collect();
-        tasks::list(&facts, &self.jobs.view(at), at)
+        let mut list = tasks::list(&facts, &self.jobs.view(at), at);
+        tasks::assign(&mut list, &mut self.colours);
+        list
     }
 
     /// The tasks whose windows should open now.
-    fn open_windows(&mut self) -> Vec<String> {
+    fn open_windows(&mut self) -> Vec<(String, usize, String)> {
         if !self.auto_windows || !self.config.auto_windows {
             return vec![];
         }
         let tasks = self.tasks();
-        let before = self.windows.closed.len();
-        let fresh = self.windows.tick(&tasks, now());
-        if self.windows.closed.len() != before {
+        let (fresh, changed) = self.windows.tick(&tasks, now());
+        if changed {
             let _ = std::fs::write(
                 self.paths.data.join("windows-closed.json"),
                 json!(self.windows.closed).to_string(),
             );
         }
         fresh
+            .into_iter()
+            .map(|(key, place)| {
+                let label = tasks
+                    .iter()
+                    .find(|t| t["key"] == key.as_str())
+                    .and_then(|t| t["title"].as_str())
+                    .unwrap_or("");
+                let short: String = key.chars().take(8).collect();
+                let title = clean_names(&format!("Spine \u{b7} {label} \u{b7} {short}"));
+                (key, place, title)
+            })
+            .collect()
     }
 
     /// Everything one task's window shows; asking is also how the window says it is still there.
@@ -881,7 +915,23 @@ impl Monitor {
         if let Some(jobs) = view["jobs"].as_array_mut() {
             jobs.retain(|j| j["session"] == key);
         }
-        view["task"] = task.unwrap_or(Value::Null);
+        view["task"] = clean(task.unwrap_or(Value::Null));
+        // Only this task's own warnings and past runs.
+        let mine: Vec<&Run> = self
+            .runs
+            .values()
+            .filter(|r| r.session == key || r.id == run)
+            .collect();
+        let alerts: Vec<Value> = self
+            .alerts
+            .iter()
+            .filter(|(k, _)| mine.iter().any(|r| k.starts_with(&r.id)))
+            .map(|(_, v)| v.clone())
+            .collect();
+        view["alerts"] = clean(json!(alerts));
+        if let Some(history) = view["history"].as_array_mut() {
+            history.retain(|h| mine.iter().any(|r| h["id"] == r.id.as_str()));
+        }
         view
     }
 
@@ -1289,9 +1339,12 @@ pub fn run_loop(shared: Arc<Shared>) {
                 changed = true;
             }
             let fresh = shared.lock().open_windows();
-            for key in fresh {
+            for (key, place, title) in fresh {
                 if let Ok(exe) = std::env::current_exe() {
-                    let _ = Command::new(exe).args(["--window", "--task", &key]).spawn();
+                    let _ = Command::new(exe)
+                        .args(["--window", "--task", &key, "--place", &place.to_string()])
+                        .args(["--name", &title])
+                        .spawn();
                 }
             }
             changed

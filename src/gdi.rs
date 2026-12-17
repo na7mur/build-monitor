@@ -110,8 +110,6 @@ extern "system" {
     fn ReleaseCapture() -> i32;
     fn DestroyWindow(w: HANDLE) -> i32;
     fn FindWindowW(class: *const u16, title: *const u16) -> HANDLE;
-    fn FindWindowExW(parent: HANDLE, after: HANDLE, class: *const u16, title: *const u16)
-        -> HANDLE;
     fn IsIconic(w: HANDLE) -> i32;
     fn ShowWindow(w: HANDLE, cmd: i32) -> i32;
     fn SetForegroundWindow(w: HANDLE) -> i32;
@@ -573,29 +571,6 @@ pub fn shut(class: &str) {
             std::thread::sleep(std::time::Duration::from_millis(150));
         }
     }
-}
-
-/// How many windows of this class are open.
-pub fn count(class: &str) -> i32 {
-    let class = wide(class);
-    let mut found = 0;
-    // SAFETY: a live, terminated string; each call walks on from the last window found.
-    unsafe {
-        let mut window = std::ptr::null_mut();
-        while found < 16 {
-            window = FindWindowExW(
-                std::ptr::null_mut(),
-                window,
-                class.as_ptr(),
-                std::ptr::null(),
-            );
-            if window.is_null() {
-                break;
-            }
-            found += 1;
-        }
-    }
-    found
 }
 
 /// Keeps the window above the others, or lets it go behind them again.

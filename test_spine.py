@@ -92,6 +92,11 @@ class Doubt(unittest.TestCase):
         head = "==== test session starts ====\n"
         self.assertTrue(self.verdict(".. [100%]\n2 passed in 1s\n" + head + "collected 2 items\ntest_a.py .\n"))
         self.assertTrue(self.verdict(head + "collected 2 items\n" + head + "2 passed in 1s\n"))
+        self.assertTrue(self.verdict(head + "collected 2 items\n.\n2 passed in 1s\n"))
+        self.assertEqual(self.verdict("...\n" + head + "==== 1 passed in 1s ====\n"), "")
+        self.assertEqual(self.verdict(head + head + "==== 1 passed in 1s ====\n" * 2), "")
+        self.assertEqual(self.verdict("    + FullyQualifiedErrorId : NativeCommandError\n"), "")
+        self.assertEqual(self.verdict("error: expected by this test\n"), "")
         self.assertEqual(self.verdict((head + "collected 1 item\n==== 1 passed in 1s ====\n") * 2), "")
 
     def test_a_swallowed_tool_failure(self):

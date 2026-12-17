@@ -277,7 +277,7 @@ def run_affected(folder: str) -> int:
         return 2
     if todo["not_covered"]:
         print("Not covered by these runs: " + ", ".join(todo["not_covered"]))
-    for command in todo["commands"]:
+    for number, command in enumerate(todo["commands"], 1):
         print(f"affected: {command}", flush=True)
         note = ("Some changed files are not covered: run the full check." if todo["not_covered"]
                 else "One of several affected commands: run the full check." if len(todo["commands"]) > 1 else "")
@@ -285,7 +285,8 @@ def run_affected(folder: str) -> int:
         partial = note if todo["not_covered"] else ""
         # The commands are the project owner's own, from .spine.json, so they run through the shell.
         # `sticky` is saved before the command starts, so a killed one cannot resume into a full pass.
-        code = run_watched(folder, command, "affected", partial=partial, more=True, sticky=note)
+        code = run_watched(folder, command, "affected", partial=partial, more=True, sticky=note,
+                           pending=number < len(todo["commands"]))
         if code:
             return code
     if todo["not_covered"]:
@@ -372,7 +373,7 @@ def narrowed(command: list[str] | str, failed: list[str]) -> list[str] | str:
 def resume(folder: str, name: str = "", dry: bool = False) -> int:
     """Picks the last unfinished or failed run of this folder back up."""
     here = str(Path(folder).resolve())
-    found = [(k, e) for k, e in checkpoints().items() if e.get("folder") == here and e.get("exit") != 0
+    found = [(k, e) for k, e in checkpoints().items() if e.get("folder") == here and (e.get("exit") != 0 or e.get("pending"))
              and (not name or e.get("name") == name)]
     if not found:
         print("Nothing to resume here: the last run passed, or none was watched.")
@@ -414,8 +415,9 @@ PYTEST_LISTED = re.compile(r"^(?:=+ )?(?:(?:\d+/)?\d+ tests? collected|no tests 
 # pytest -q has no header: its progress line is all that says a session began.
 DOTS = re.compile(r"^(?=[.FE]|[sxX]+[.FE])[.FsxXE]+(?:\s+\[\s*\d+%\])?$")
 # Another tool's own words for "this failed", for when a script drops its exit code.
-FAILURE = re.compile(r"^error(?:\[E\d+\])?:|^npm ERR!|^error TS\d+|: (?:fatal )?error (?:TS|CS|C|LNK|MSB)\d+|^--- FAIL:"
-                     r"|^Tests:\s+\d+ failed|^Build FAILED|^FAILURE: Build failed|^BUILD FAILED|FullyQualifiedErrorId"
+FAILURE = re.compile(r"^error\[E\d+\]:|^error: (?:could not compile|test failed|aborting)|^npm ERR!|^error TS\d+|: (?:fatal )?error (?:TS|CS|C|LNK|MSB)\d+|^--- FAIL:"
+                     r"|^Tests:\s+\d+ failed|^Build FAILED|^FAILURE: Build failed|^BUILD FAILED"
+                     r"|FullyQualifiedErrorId(?!\s*:\s*NativeCommandError)"
                      r"|^FAIL \[|^Summary \[.*\b[1-9]\d* failed")
 EXECUTED = ("passed", "failed", "error", "errors", "xfailed", "xpassed")
 
@@ -433,11 +435,11 @@ def unlisted_tools(command: str) -> list[str]:
 def doubt(log: Path, command: str) -> str:
     """Why an exit code of 0 does not prove the tests passed; empty when nothing speaks against it."""
     collected = results = executed = deselected = summaries = cargo_started = cargo_ended = unit_total = unit_ends = 0
-    open_session = False                            # a pytest session with no result line yet
+    sessions = 0                                    # pytest sessions with a header and no result line yet
     orphaned = False
     from_collect = failed = unfinished = False
     for path in (log, log.with_suffix(".err")):
-        dots = False                                # a progress line with no result after it yet
+        dots = ellipsis = False                     # a progress line with no result after it yet
         last = 0
         try:
             with open(path, "rb") as f:
@@ -451,16 +453,17 @@ def doubt(log: Path, command: str) -> str:
                     elif found := re.match(r"\d+ workers? \[(\d+) items?\]", line):
                         collected += int(found[1])
                     elif re.match(r"=+ test session starts =+$", line):
-                        orphaned |= open_session or dots        # the one before never finished
-                        open_session, dots = True, False
+                        orphaned |= dots and not ellipsis       # a quiet run before this one never finished
+                        sessions, dots = sessions + 1, False
                         last = 0
                     elif PYTEST_LISTED.match(line):
-                        open_session = dots = False
+                        sessions, dots = max(sessions - line.startswith("="), 0), False
                         collected -= last
                         last = 0
                     elif found := PYTEST_END.match(line):
                         summaries += 1
-                        open_session = dots = False
+                        # pytest -q has no header and prints its result bare: it closes no other session.
+                        sessions, dots = max(sessions - line.startswith("="), 0), False
                         for number, word in re.findall(r"(\d+) ([a-z ]+)", found[1]):
                             word = word.strip()
                             if word in EXECUTED or word == "skipped":
@@ -487,6 +490,7 @@ def doubt(log: Path, command: str) -> str:
                             unit_total -= int(skipped[1])
                     elif DOTS.match(line) and cargo_started == cargo_ended:
                         dots = True
+                        ellipsis = line == "..."
         except OSError as problem:
             if path != log and isinstance(problem, FileNotFoundError):
                 continue                            # a log with no separate error stream
@@ -498,7 +502,7 @@ def doubt(log: Path, command: str) -> str:
         return f"{collected} tests were collected but only {results} reported a result."
     if cargo_started > cargo_ended:
         return "A Rust test program stopped before giving its result."
-    if orphaned or open_session or unfinished:
+    if orphaned or sessions or unfinished:
         return "A pytest run started and never gave its result line (-qq hides it: use one -q at most)."
     seen = {"pytest": summaries, "cargo": cargo_ended, "unittest": unit_ends}
     missing = [name for name in unlisted_tools(command) if not seen[name]]
@@ -511,7 +515,8 @@ def doubt(log: Path, command: str) -> str:
 
 def run_watched(folder: str, command: list[str] | str, name: str = "", done: list[str] | None = None,
                 key: str = "", profile: str = "", verify: str = "",
-                partial: str = "", more: bool = False, sticky: str = "") -> int:
+                partial: str = "", more: bool = False, sticky: str = "",
+                pending: bool = False) -> int:
     """The command's output goes to a log the monitor follows; the caller only gets the outcome."""
     (DATA / "runs").mkdir(parents=True, exist_ok=True)
     run_id = secrets.token_hex(8)
@@ -522,7 +527,7 @@ def run_watched(folder: str, command: list[str] | str, name: str = "", done: lis
     key = key or f"{here}|{name}"
     # Written before the run starts, so a run that is killed can still be resumed.
     entry = {"folder": here, "name": name, "command": command, "state": tree_state(here), "done": done or [],
-             "failed": [], "exit": None, "when": time.strftime("%Y-%m-%d %H:%M"), "sticky": sticky}
+             "failed": [], "exit": None, "when": time.strftime("%Y-%m-%d %H:%M"), "sticky": sticky, "pending": pending}
     original = checkpoints().get(key, {}).get("command") if done is not None else None
     if original:                                    # keep the full command, not the narrowed one
         entry["command"] = original
@@ -550,6 +555,10 @@ def run_watched(folder: str, command: list[str] | str, name: str = "", done: lis
     with open(log, "ab") as out:
         out.write(f"\n[check] exit {code}\n".encode())
     steps, failures = reached(log)
+    # Asked before anything is recorded: the monitor reads more than this script does.
+    seen = from_monitor(log.name) or {}
+    if not code and not unproven and seen.get("state") == "unsure":
+        wrong = unproven = str(seen.get("diagnosis", {}).get("why") or "The monitor saw a failure in the output.")
     # The state is taken again: a build may write files, and what was built is what counts.
     # An unproven run is not a passed one, and none of its steps count as done.
     entry.update(done=[] if unproven else list(dict.fromkeys((done or []) + steps)), failed=failures,
@@ -558,10 +567,6 @@ def run_watched(folder: str, command: list[str] | str, name: str = "", done: lis
     if code and (entry["done"] or failures):
         print("saved: `check.py resume` continues from here")
     slow = slowness.report(DATA, run_id, slowness.opaque(here, str(entry["command"]), profile), log, took, code or (2 if unproven else 0), verify)
-    seen = from_monitor(log.name) or {}
-    if not code and not unproven and seen.get("state") == "unsure":
-        wrong = unproven = str(seen.get("diagnosis", {}).get("why") or "The monitor saw a failure in the output.")
-        save_checkpoint(key, dict(entry, done=[], exit=2))
     failed = seen.get("tests", {}).get("failed", 0)
     print(f"exit {code}" + (f", {failed} test(s) failed" if failed else ""))
     if unproven:

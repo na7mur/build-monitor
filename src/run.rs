@@ -13,6 +13,7 @@ const ERROR: &str = r"FullyQualifiedErrorId|^error(\[E\d+\])?:|^FAILED |^FAIL  |
 const NOISE: &str = r"^\s*$|^\d+ INFO:|^\s+\^|^\s*~|CategoryInfo|^\s+\+ \.\.\.|DeprecationWarning|^\s*lt\.|^qt\.|WARNING: Failed to collect submodules|failed during activation|^PASS  |^SKIP  |^Adding imports:";
 /// Failures of other tools: npm, TypeScript, .NET and MSVC, gcc, CMake, Gradle, Go, Docker, make, git.
 const GENERIC: &str = r"^npm ERR!|^error TS\d+|: (?:fatal )?error (?:TS|CS|C|LNK|MSB)\d+|: error: |^Build FAILED|^FAILURE: Build failed|^BUILD FAILED|^CMake Error|^--- FAIL:|^ERROR \[|^Tests:\s+\d+ failed|^fatal: |^make(?:\[\d+\])?: \*\*\* |^panic: |^Unhandled exception";
+const FAILURE: &str = r"^error\[E\d+\]:|^error: (?:could not compile|test failed|aborting)|^npm ERR!|^error TS\d+|: (?:fatal )?error (?:TS|CS|C|LNK|MSB)\d+|^--- FAIL:|^Tests:\s+\d+ failed|^Build FAILED|^FAILURE: Build failed|^BUILD FAILED|^FAIL \[|^Summary \[.*\b[1-9]\d* failed";
 const STOPS: &str = r"FullyQualifiedErrorId";
 const SOFT: &str = r"^Traceback |SystemExit|was not found|is missing|^ERROR[: ]|panicked at";
 
@@ -98,6 +99,22 @@ mod tests {
         let run = fed(&["error[E0308]: mismatched types"]);
         assert!(run.saw_failure);
         assert!(!fed(&["Compiling x v1.0.0", "Finished"]).saw_failure);
+    }
+
+    #[test]
+    fn harmless_error_words_do_not_fail_a_run() {
+        for line in [
+            "prog: error: the following arguments are required",
+            "fatal: not a git repository",
+            "error: expected by this test",
+            "    + FullyQualifiedErrorId : NativeCommandError",
+        ] {
+            assert!(!fed(&[line]).saw_failure, "{line}");
+        }
+        assert_eq!(
+            fed(&["error[E0308]: mismatched types", "Done: build finished"]).state,
+            State::Unsure
+        );
     }
 
     #[test]
@@ -520,7 +537,7 @@ impl Run {
             self.set_time(&task, took);
         }
         self.doubt = cut(done["doubt"].as_str().unwrap_or(""), 200).to_string();
-        if code == 0 && self.doubt.is_empty() && (self.saw_failure || self.reports_failure()) {
+        if code == 0 && self.doubt.is_empty() && self.reports_failure() {
             self.doubt =
                 "The output shows a failure, but the command still reported success.".into();
         }
@@ -651,6 +668,9 @@ impl Run {
             }
             return;
         }
+        // Only words no passing run prints.  PowerShell 5.1 wraps any stderr line in a NativeCommandError.
+        self.saw_failure |= re!(FAILURE).is_match(line)
+            || (line.contains("FullyQualifiedErrorId") && !line.contains("NativeCommandError"));
         self.activity(line);
         if let Some(name) = line.strip_prefix("[check] run: ") {
             self.task = Some(cut(name.trim(), 60).replace('|', "/"));
@@ -816,7 +836,6 @@ impl Run {
 
     fn report(&mut self, line: &str, now: f64) {
         if re!(STOPS).is_match(line) {
-            self.saw_failure = true;
             self.finish(State::Stopped, now);
             let (why, next) = self.diagnose();
             let lines = self.key_lines();
@@ -892,7 +911,6 @@ impl Run {
         next: &str,
         mut lines: Vec<String>,
     ) {
-        self.saw_failure |= severity == "error" && category != "stopped";
         let step = if self.state == State::Stopped {
             self.failed_step()
         } else {
@@ -929,9 +947,10 @@ impl Run {
         }
     }
 
-    /// A failed test, or a result line that counts failures or errors.
+    /// A failed test, another tool's failure, or a result line that counts failures or errors.
     fn reports_failure(&self) -> bool {
-        self.tests_failed() > 0
+        self.saw_failure
+            || self.tests_failed() > 0
             || self
                 .summary
                 .iter()

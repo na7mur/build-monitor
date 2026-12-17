@@ -13,7 +13,7 @@ const ERROR: &str = r"FullyQualifiedErrorId|^error(\[E\d+\])?:|^FAILED |^FAIL  |
 const NOISE: &str = r"^\s*$|^\d+ INFO:|^\s+\^|^\s*~|CategoryInfo|^\s+\+ \.\.\.|DeprecationWarning|^\s*lt\.|^qt\.|WARNING: Failed to collect submodules|failed during activation|^PASS  |^SKIP  |^Adding imports:";
 /// Failures of other tools: npm, TypeScript, .NET and MSVC, gcc, CMake, Gradle, Go, Docker, make, git.
 const GENERIC: &str = r"^npm ERR!|^error TS\d+|: (?:fatal )?error (?:TS|CS|C|LNK|MSB)\d+|: error: |^Build FAILED|^FAILURE: Build failed|^BUILD FAILED|^CMake Error|^--- FAIL:|^ERROR \[|^Tests:\s+\d+ failed|^fatal: |^make(?:\[\d+\])?: \*\*\* |^panic: |^Unhandled exception";
-const FAILURE: &str = r"^error\[E\d+\]:|^error: (?:could not compile|test failed|aborting)|^npm ERR!|^error TS\d+|: (?:fatal )?error (?:TS|CS|C|LNK|MSB)\d+|^--- FAIL:|^Tests:\s+\d+ failed|^Build FAILED|^FAILURE: Build failed|^BUILD FAILED|^FAIL \[|^Summary \[.*\b[1-9]\d* failed";
+const FAILURE: &str = r"^error\[E\d+\]:|^error: (?:could not compile|test failed|aborting)|^npm ERR!|^error TS\d+|: (?:fatal )?error (?:TS|CS|C|LNK|MSB)\d+|^--- FAIL:|^Tests:\s+\d+ failed|^Build FAILED|^FAILURE: Build failed|^BUILD FAILED|^FAIL \[|^Summary \[.*\b[1-9]\d* failed|^make(?:\[\d+\])?: \*\*\* |^CMake Error|^panic: |^Unhandled exception|^\S+:\d+:\d+: (?:fatal )?error: |^error: (?:failed to|linking|linker|subprocess)";
 const STOPS: &str = r"FullyQualifiedErrorId";
 const SOFT: &str = r"^Traceback |SystemExit|was not found|is missing|^ERROR[: ]|panicked at";
 
@@ -115,6 +115,19 @@ mod tests {
             fed(&["error[E0308]: mismatched types", "Done: build finished"]).state,
             State::Unsure
         );
+    }
+
+    #[test]
+    fn smoke_and_tool_failures_still_count() {
+        for line in [
+            "FAIL  window opens",
+            "make: *** [all] Error 2",
+            "panic: boom",
+        ] {
+            assert!(fed(&[line]).saw_failure, "{line}");
+        }
+        // Expected words inside a build with steps stay a warning.
+        assert!(!fed(&["=== Building ===", "npm ERR! expected"]).saw_failure);
     }
 
     #[test]
@@ -669,7 +682,10 @@ impl Run {
             return;
         }
         // Only words no passing run prints.  PowerShell 5.1 wraps any stderr line in a NativeCommandError.
-        self.saw_failure |= re!(FAILURE).is_match(line)
+        // Another tool's words in a build with steps may be a test printing them on purpose.
+        self.saw_failure |= (re!(FAILURE).is_match(line) && !self.merely_possible(line))
+            || line.starts_with("FAIL  ")
+            || self.own_pattern(line)
             || (line.contains("FullyQualifiedErrorId") && !line.contains("NativeCommandError"));
         self.activity(line);
         if let Some(name) = line.strip_prefix("[check] run: ") {
@@ -835,7 +851,7 @@ impl Run {
     }
 
     fn report(&mut self, line: &str, now: f64) {
-        if re!(STOPS).is_match(line) {
+        if re!(STOPS).is_match(line) && !line.contains("NativeCommandError") {
             self.finish(State::Stopped, now);
             let (why, next) = self.diagnose();
             let lines = self.key_lines();

@@ -1,7 +1,8 @@
 # Spine. Copyright (c) 2026 Red CodeK, part of Spine. All rights reserved.
 # Proprietary: no copying, redistribution, derivative works or AI training without written permission. See LICENSE.
 # A build script that tells Spine where it is:  .\build.ps1 > build.log 2> build.err
-# A cmdlet inside a step needs -ErrorAction Stop, or its failure still counts the step as done.
+# A failed cmdlet stops the build, or its step would count as done.  Native stderr is left alone.
+$PSDefaultParameterValues['*:ErrorAction'] = 'Stop'
 function Step($name, [scriptblock]$work) {
     # check.py resume lists the finished steps here, so they are not done again.
     if (($env:SPINE_DONE -split ';') -contains $name) { "skipped, already done: $name"; return }

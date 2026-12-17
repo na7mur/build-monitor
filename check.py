@@ -418,7 +418,8 @@ DOTS = re.compile(r"^(?=[.FE]|[sxX]+[.FE])[.FsxXE]+(?:\s+\[\s*\d+%\])?$")
 FAILURE = re.compile(r"^error\[E\d+\]:|^error: (?:could not compile|test failed|aborting)|^npm ERR!|^error TS\d+|: (?:fatal )?error (?:TS|CS|C|LNK|MSB)\d+|^--- FAIL:"
                      r"|^Tests:\s+\d+ failed|^Build FAILED|^FAILURE: Build failed|^BUILD FAILED"
                      r"|FullyQualifiedErrorId(?!\s*:\s*NativeCommandError)"
-                     r"|^FAIL \[|^Summary \[.*\b[1-9]\d* failed")
+                     r"|^FAIL \[|^Summary \[.*\b[1-9]\d* failed"
+                     r"|^make(?:\[\d+\])?: \*\*\* |^CMake Error|^panic: |^Unhandled exception|^\S+:\d+:\d+: (?:fatal )?error: |^error: (?:failed to|linking|linker|subprocess)")
 EXECUTED = ("passed", "failed", "error", "errors", "xfailed", "xpassed")
 
 
@@ -439,7 +440,7 @@ def doubt(log: Path, command: str) -> str:
     orphaned = False
     from_collect = failed = unfinished = False
     for path in (log, log.with_suffix(".err")):
-        dots = ellipsis = False                     # a progress line with no result after it yet
+        dots = False                                # a progress line with no result after it yet
         last = 0
         try:
             with open(path, "rb") as f:
@@ -453,7 +454,7 @@ def doubt(log: Path, command: str) -> str:
                     elif found := re.match(r"\d+ workers? \[(\d+) items?\]", line):
                         collected += int(found[1])
                     elif re.match(r"=+ test session starts =+$", line):
-                        orphaned |= dots and not ellipsis       # a quiet run before this one never finished
+                        orphaned |= dots                        # a quiet run before this one never finished
                         sessions, dots = sessions + 1, False
                         last = 0
                     elif PYTEST_LISTED.match(line):
@@ -490,7 +491,6 @@ def doubt(log: Path, command: str) -> str:
                             unit_total -= int(skipped[1])
                     elif DOTS.match(line) and cargo_started == cargo_ended:
                         dots = True
-                        ellipsis = line == "..."
         except OSError as problem:
             if path != log and isinstance(problem, FileNotFoundError):
                 continue                            # a log with no separate error stream

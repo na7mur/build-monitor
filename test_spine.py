@@ -93,7 +93,7 @@ class Doubt(unittest.TestCase):
         self.assertTrue(self.verdict(".. [100%]\n2 passed in 1s\n" + head + "collected 2 items\ntest_a.py .\n"))
         self.assertTrue(self.verdict(head + "collected 2 items\n" + head + "2 passed in 1s\n"))
         self.assertTrue(self.verdict(head + "collected 2 items\n.\n2 passed in 1s\n"))
-        self.assertEqual(self.verdict("...\n" + head + "==== 1 passed in 1s ====\n"), "")
+        self.assertTrue(self.verdict("...\n" + head + "==== 1 passed in 1s ====\n"))
         self.assertEqual(self.verdict(head + head + "==== 1 passed in 1s ====\n" * 2), "")
         self.assertEqual(self.verdict("    + FullyQualifiedErrorId : NativeCommandError\n"), "")
         self.assertEqual(self.verdict("error: expected by this test\n"), "")
@@ -101,7 +101,9 @@ class Doubt(unittest.TestCase):
 
     def test_a_swallowed_tool_failure(self):
         for text in ("error[E0308]: mismatched types\n", "--- FAIL: TestX (0.00s)\n", "Tests:       1 failed, 2 passed\n",
-                     "     Summary [   0.1s] 3 tests run: 2 passed, 1 failed, 0 skipped\n", "npm ERR! code 1\n"):
+                     "     Summary [   0.1s] 3 tests run: 2 passed, 1 failed, 0 skipped\n", "npm ERR! code 1\n",
+                     "make: *** [all] Error 2\n", "CMake Error at x\n", "a.c:3:1: error: boom\n",
+                     "error: failed to run custom build command\n", "error: subprocess-exited-with-error\n"):
             self.assertTrue(self.verdict(text), text)
         self.assertEqual(self.verdict("0 errors\nwarning: unused\n"), "")
 

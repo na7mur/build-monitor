@@ -547,8 +547,11 @@ impl Monitor {
             // Over: nothing is running, or the log has been quiet for half an hour.
             let over = (tree.is_empty() && silent > 120.0) || silent > 1800.0;
             // A wrapped run ends with its receipt; without one only the death of the wrapper ends it.
+            // Windows gives a dead process's number to a new one: only one older than the log is the wrapper.
             let alive = run.wrapper != 0
-                && monitor_core::win::Process::query(run.wrapper).is_some_and(|p| p.alive());
+                && monitor_core::win::Process::query(run.wrapper).is_some_and(|p| {
+                    p.alive() && could_have_written(p.usage().created, run.created)
+                });
             let held =
                 run.receipted && (silent < 5.0 || alive || (run.wrapper == 0 && silent < 1800.0));
             let over = if run.receipted { !held } else { over };
@@ -1203,5 +1206,21 @@ pub fn run_loop(shared: Arc<Shared>) {
             shared.push();
         }
         std::thread::sleep(Duration::from_millis(if busy { 500 } else { 2000 }));
+    }
+}
+
+/// A process can have written a log only if it was already running when the log was made.
+fn could_have_written(process_started: f64, log_created: f64) -> bool {
+    process_started <= log_created + 2.0
+}
+
+#[cfg(test)]
+mod reuse_tests {
+    use super::could_have_written;
+
+    #[test]
+    fn a_process_started_after_the_log_is_a_reused_number() {
+        assert!(could_have_written(99.0, 100.0));
+        assert!(!could_have_written(160.0, 100.0));
     }
 }

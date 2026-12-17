@@ -234,7 +234,7 @@ def plan(folder: str) -> dict:
     if tests:
         commands.append("python -m pytest -q " + " ".join(f'"{t}"' for t in dict.fromkeys(tests)))
     if uncovered and config.get("full"):
-        commands = [config["full"]]
+        commands, uncovered = [config["full"]], []
     return {"commands": list(dict.fromkeys(commands)), "not_covered": uncovered[:20]}
 
 
@@ -279,14 +279,27 @@ def run_affected(folder: str) -> int:
         print("Not covered by these runs: " + ", ".join(todo["not_covered"]))
     for command in todo["commands"]:
         print(f"affected: {command}", flush=True)
+        note = ("Some changed files are not covered: run the full check." if todo["not_covered"]
+                else "One of several affected commands: run the full check." if len(todo["commands"]) > 1 else "")
+        # A run of everything that is needed is a pass when each command is; an uncovered file never is.
+        partial = note if todo["not_covered"] else ""
         # The commands are the project owner's own, from .spine.json, so they run through the shell.
-        code = run_watched(folder, command, "affected")
+        code = run_watched(folder, command, "affected", partial=partial, more=True)
+        if note and not partial:
+            remember_partial(folder, "affected", note)
         if code:
             return code
     if todo["not_covered"]:
         print("Incomplete: run the full check, some changed files are not covered.")
         return 2                                    # passing part of it is not passing
     return 0
+
+
+def remember_partial(folder: str, name: str, note: str):
+    """A later resume of this one command must not read as the whole set passing."""
+    key = f"{Path(folder).resolve()}|{name}"
+    if entry := checkpoints().get(key):
+        save_checkpoint(key, dict(entry, partial=note))
 
 
 def from_monitor(log_name: str) -> dict | None:
@@ -381,6 +394,7 @@ def resume(folder: str, name: str = "", dry: bool = False) -> int:
     if dry:
         return 0
     partial = "Only the unfinished part ran. Run the whole check once." if done or command != entry["command"] else ""
+    partial = partial or entry.get("partial", "")
     return run_watched(here, command, entry.get("name", ""), done, key, partial=partial)
 
 
@@ -397,67 +411,103 @@ def tail(path: Path, lines: int = 12) -> list[str]:
 TEST_TOOLS = {"pytest": r"\bpytest\b", "cargo": r"\bcargo(?:\.exe)?\b.*\btest\b", "unittest": r"\bunittest\b"}
 LISTING = r"(?:^|\s)(?:--collect-only|--co|--no-run|--list|--help|--version|-h)(?:\s|$)"
 PYTEST_END = re.compile(r"^(?:=+ )?((?:\d+ [a-z ]+?(?:, )?)+|no tests ran) in [\d.]+s(?: \([^)]*\))?(?: =+)?$")
+# The last line of a run that was only asked to list its tests.
+PYTEST_LISTED = re.compile(r"^(?:=+ )?(?:(?:\d+/)?\d+ tests? collected|no tests collected)\b.* in [\d.]+s")
+# pytest -q has no header: its progress line is all that says a session began.
+DOTS = re.compile(r"^(?=[.FE]|[sxX]+[.FE])[.FsxXE]+(?:\s+\[\s*\d+%\])?$")
+EXECUTED = ("passed", "failed", "error", "errors", "xfailed", "xpassed")
+
+
+def unlisted_tools(command: str) -> list[str]:
+    """The test tools the command asks to run tests, not merely to list, build or name their version."""
+    found = []
+    for part in re.split(r"&&|\|\||[;&|\n]", command):
+        if re.search(LISTING, part):
+            continue
+        found += [name for name, pattern in TEST_TOOLS.items() if re.search(pattern, part)]
+    return found
 
 
 def doubt(log: Path, command: str) -> str:
     """Why an exit code of 0 does not prove the tests passed; empty when nothing speaks against it."""
-    collected = results = deselected = summaries = cargo_started = cargo_total = cargo_ended = unit_total = unit_ends = 0
-    from_collect = failed = False
+    collected = results = executed = deselected = summaries = cargo_started = cargo_ended = unit_total = unit_ends = 0
+    sessions = closed = 0
+    from_collect = failed = unfinished = False
     for path in (log, log.with_suffix(".err")):
+        dots = False                                # a progress line with no result after it yet
+        last = 0
         try:
             with open(path, "rb") as f:
                 for raw in f:
                     line = re.sub(r"\x1b\[[0-9;]*m", "", raw.decode("utf-8", "replace")).strip()
-                    if found := re.match(r"collected (\d+) items?", line):
-                        collected += int(found[1])
+                    if found := re.match(r"(?:collecting[ .]*)?collected (\d+) items?", line):
+                        last = int(found[1])
+                        collected += last
                         from_collect = True
                     elif found := re.match(r"\d+ workers? \[(\d+) items?\]", line):
                         collected += int(found[1])
+                    elif re.match(r"=+ test session starts =+$", line):
+                        sessions += 1
+                        last = 0
+                    elif PYTEST_LISTED.match(line):
+                        closed += 1
+                        collected -= last
+                        last = 0
                     elif found := PYTEST_END.match(line):
                         summaries += 1
+                        closed += 1
+                        dots = False
                         for number, word in re.findall(r"(\d+) ([a-z ]+)", found[1]):
                             word = word.strip()
-                            if word in ("passed", "failed", "error", "errors", "skipped", "xfailed", "xpassed"):
+                            if word in EXECUTED or word == "skipped":
                                 results += int(number)
+                                executed += int(number) if word != "skipped" else 0
                                 failed |= word in ("failed", "error", "errors")
                             elif word == "deselected":
                                 deselected += int(number)
                     elif found := re.match(r"running (\d+) tests?$", line):
                         cargo_started += 1
-                        cargo_total += int(found[1])
                     elif line.startswith("test result: "):
                         cargo_ended += 1
+                        dots = False
                         failed |= line.startswith("test result: FAILED")
+                        if counts := re.search(r"(\d+) passed; (\d+) failed", line):
+                            executed += int(counts[1]) + int(counts[2])
                     elif found := re.match(r"Ran (\d+) tests? in ", line):
                         unit_ends += 1
                         unit_total += int(found[1])
-                    elif unit_ends and line.startswith("FAILED ("):
-                        failed = True
+                        dots = False
+                    elif unit_ends and line.startswith(("FAILED (", "OK (")):
+                        failed |= line.startswith("FAILED")
+                        if skipped := re.search(r"skipped=(\d+)", line):
+                            unit_total -= int(skipped[1])
+                    elif DOTS.match(line) and cargo_started == cargo_ended:
+                        dots = True
         except OSError as problem:
             if path != log and isinstance(problem, FileNotFoundError):
                 continue                            # a log with no separate error stream
             return "The log could not be read back, so the result is not proven."
+        unfinished |= dots
     if failed:
         return "Tests failed, but the command still reported success."
     if collected and results + (deselected if from_collect else 0) < collected:
         return f"{collected} tests were collected but only {results} reported a result."
     if cargo_started > cargo_ended:
         return "A Rust test program stopped before giving its result."
-    if re.search(LISTING, command):
-        return ""                                   # asked to list or build, not to run
+    if sessions > closed or unfinished:
+        return "A pytest run started and never gave its result line."
     seen = {"pytest": summaries, "cargo": cargo_ended, "unittest": unit_ends}
-    missing = [name for name, pattern in TEST_TOOLS.items() if re.search(pattern, command) and not seen[name]]
+    missing = [name for name in unlisted_tools(command) if not seen[name]]
     if missing:
         return f"A {missing[0]} run ended without its result line."
-    ran = results + cargo_total + unit_total
-    if not ran and (summaries or cargo_started or unit_ends):
+    if not executed + unit_total and (summaries or cargo_started or unit_ends):
         return "No tests ran."
     return ""
 
 
 def run_watched(folder: str, command: list[str] | str, name: str = "", done: list[str] | None = None,
                 key: str = "", profile: str = "", verify: str = "",
-                partial: str = "") -> int:
+                partial: str = "", more: bool = False) -> int:
     """The command's output goes to a log the monitor follows; the caller only gets the outcome."""
     (DATA / "runs").mkdir(parents=True, exist_ok=True)
     run_id = secrets.token_hex(8)
@@ -468,7 +518,7 @@ def run_watched(folder: str, command: list[str] | str, name: str = "", done: lis
     key = key or f"{here}|{name}"
     # Written before the run starts, so a run that is killed can still be resumed.
     entry = {"folder": here, "name": name, "command": command, "state": tree_state(here), "done": done or [],
-             "failed": [], "exit": None, "when": time.strftime("%Y-%m-%d %H:%M")}
+             "failed": [], "exit": None, "when": time.strftime("%Y-%m-%d %H:%M"), "partial": partial}
     original = checkpoints().get(key, {}).get("command") if done is not None else None
     if original:                                    # keep the full command, not the narrowed one
         entry["command"] = original
@@ -488,7 +538,8 @@ def run_watched(folder: str, command: list[str] | str, name: str = "", done: lis
     took = int((time.monotonic() - started) * 1000)
     # Written whole or not at all, after the child has ended, with how much each stream holds.
     shown = command if isinstance(command, str) else subprocess.list2cmdline(command)
-    unproven = "" if code else (partial or doubt(log, shown))
+    wrong = "" if code else doubt(log, shown)
+    unproven = "" if code else (wrong or partial)
     slowness.save(log.with_suffix(".done"), {"exit": code, "out": log.stat().st_size,
                                               "err": log.with_suffix(".err").stat().st_size, "ms": took,
                                               "doubt": unproven})
@@ -522,7 +573,8 @@ def run_watched(folder: str, command: list[str] | str, name: str = "", done: lis
     said = slowness.line(slow, slowness.load(DATA / "slowness" / "names.json", {}))
     if said:
         print(said)
-    return 1 if code else 2 if unproven else 0
+    # `more`: the caller has further commands, and being one part of them is not this command's failure.
+    return 1 if code else 2 if (wrong if more else unproven) else 0
 
 
 def main(argv: list[str]) -> int:

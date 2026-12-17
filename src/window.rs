@@ -674,11 +674,16 @@ fn main_page(c: &Canvas, s: &State) {
         }
         y += 24.0;
     }
-    if state == "stopped" {
+    if state == "stopped" || state == "unsure" {
         y += 8.0;
         let why = run["diagnosis"]["why"].as_str().unwrap_or("");
+        let tone = if state == "unsure" {
+            gdi::AMBER
+        } else {
+            gdi::RED
+        };
         if y < 530.0 {
-            c.text((24.0, y), &short(why, 58), 14.0, gdi::RED, true, true);
+            c.text((24.0, y), &short(why, 58), 14.0, tone, true, true);
         }
     } else if let Some(alert) = s.view["alerts"][0]["text"].as_str() {
         if y < 525.0 {

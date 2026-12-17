@@ -3,6 +3,7 @@
 """The wrapper's own rules, with no monitor running."""
 import json
 import os
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -63,6 +64,48 @@ class Rules(unittest.TestCase):
     def test_local_calls_use_no_proxy(self):
         os.environ["HTTP_PROXY"] = "http://127.0.0.1:1"
         self.assertNotIn("http", [k for h in check.LOCAL.handlers for k in getattr(h, "proxies", {})])
+
+
+class Doubt(unittest.TestCase):
+    def verdict(self, text, command="python build.py", errors=""):
+        log = Path(tempfile.mkdtemp(), "run.log")
+        log.write_text(text, "utf-8")
+        log.with_suffix(".err").write_text(errors, "utf-8")
+        return check.doubt(log, command)
+
+    def test_skipped_and_ignored_tests_did_not_run(self):
+        self.assertEqual(self.verdict("collected 3 items\n3 skipped in 0.01s\n"), "No tests ran.")
+        self.assertEqual(self.verdict("running 2 tests\ntest result: ok. 0 passed; 0 failed; 2 ignored\n"), "No tests ran.")
+        self.assertEqual(self.verdict("", errors="Ran 2 tests in 0.1s\n\nOK (skipped=2)\n"), "No tests ran.")
+        self.assertEqual(self.verdict("2 passed, 1 skipped in 0.01s\n"), "")
+        self.assertEqual(self.verdict("", errors="Ran 2 tests in 0.1s\n\nOK (skipped=1)\n"), "")
+
+    def test_a_session_without_a_result_line(self):
+        for text in ("collecting ... collected 2 items\ntest_a.py::test_a PASSED\n",
+                     "==== test session starts ====\nplatform win32\n", ".\n", "..F [ 60%]\n",
+                     "3 passed in 1s\n..\n"):
+            self.assertTrue(self.verdict(text), text)
+        self.assertEqual(self.verdict(".. [100%]\n2 passed in 0.01s\n"), "")
+        self.assertEqual(self.verdict("running 2 tests\n..\ntest result: ok. 2 passed; 0 failed\n"), "")
+
+    def test_listing_is_only_the_tools_own_business(self):
+        self.assertTrue(self.verdict("", "python -m pytest tests && git --version"))
+        self.assertTrue(self.verdict("ok\n", "pytest tests; tool --list"))
+        self.assertEqual(self.verdict("pytest 8.0.0\n", "python -m pytest --version"), "")
+        listed = "==== test session starts ====\ncollected 2 items\n==== 2 tests collected in 0.01s ====\n"
+        self.assertEqual(self.verdict(listed, "pytest --collect-only"), "")
+
+
+class Versions(unittest.TestCase):
+    def test_every_file_names_the_same_version(self):
+        root = Path(__file__).resolve().parent
+        read = lambda name: (root / name).read_text("utf-8")
+        version = re.search(r'^version = "([^"]+)"', read("Cargo.toml"), re.M)[1]
+        build = read("build.rs")
+        self.assertEqual(re.findall(r'"(?:File|Product)Version", "([^"]+)"', build), [version] * 2)
+        self.assertEqual(re.findall(r"(?:FILE|PRODUCT)VERSION (\d+,\d+,\d+),0", build), [version.replace(".", ",")] * 2)
+        self.assertIn(f'#define Version "{version}"', read("installer/spine.iss"))
+        self.assertIn(f'version="{version}.0"', read("assets/spine.manifest"))
 
 
 if __name__ == "__main__":

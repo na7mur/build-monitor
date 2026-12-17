@@ -15,6 +15,15 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - name: The tag must be the version in the code
+        shell: pwsh
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          foreach ($pair in @(@('Cargo.toml', '(?m)^version = "([^"]+)"'), @('installer\spine.iss', '#define Version "([^"]+)"'))) {
+            $found = [regex]::Match((Get-Content -Raw $pair[0]), $pair[1]).Groups[1].Value
+            if ($env:TAG -cne "v$found") { Write-Error "Tag $env:TAG does not match version '$found' in $($pair[0])"; exit 1 }
+          }
       - name: Test and build
         shell: pwsh
         run: |

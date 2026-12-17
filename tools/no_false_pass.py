@@ -98,6 +98,62 @@ def main():
             run("rust-zero-tests", script("h.py", "print('running 0 tests'); print('test result: ok. 0 passed; 0 failed; 0 ignored')"), "unsure", 2),
             run("rust-quit-early", script("i.py", "print('running 4 tests')"), "unsure", 2),
         ]
+        put("test_skip.py", "import pytest\n@pytest.mark.skip\ndef test_a():\n    pass\n")
+
+        def crash(name, flag):
+            """A build script whose pytest dies part way and whose exit code is dropped."""
+            return script(name, "import subprocess,sys\nsubprocess.run([sys.executable,'-m','pytest',"
+                                f"'-p','no:cacheprovider','{flag}','test_quit.py'])\n")
+        results += [
+            run("all-skipped", pytest + ["test_skip.py"], "unsure", 2),
+            run("swallowed-crash-verbose", crash("m.py", "-v"), "unsure", 2),
+            run("swallowed-crash-quiet", crash("n.py", "-q"), "unsure", 2),
+            run("version-flag-elsewhere", [PY, put("o.py", "print('no tests here')"), "&&", "pytest", "-h"], "passed", 0),
+            run("error-only-summary", script("p.py", "print('1 error in 0.10s'); print('Done: fine')"), "unsure", 2),
+        ]
+        # A partial `affected` run: one changed file has a rule, the other has none.
+        partial = work / "partial"
+        partial.mkdir()
+        (partial / ".spine.json").write_text(json.dumps({"rules": [{"changed": "a.txt", "run": "echo ok"}]}), "utf-8")
+        subprocess.run(["git", "init", "-q", str(partial)], check=True)
+        subprocess.run(["git", "-C", str(partial), "add", ".spine.json"], check=True)
+        subprocess.run(["git", "-C", str(partial), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x"],
+                       check=True)
+        for name in ("a.txt", "b.txt"):
+            (partial / name).write_text("x", "utf-8")
+        for step in (["trust"], ["affected"], ["resume"]):
+            before = {r["id"] for r in ask("/runs")}
+            done = subprocess.run([PY, str(ROOT / "check.py"), *step, "--in", str(partial)], env=env,
+                                  capture_output=True, text=True, timeout=180)
+            if step == ["trust"]:
+                continue
+            seen = ""
+            for _ in range(30):
+                new = [r for r in ask("/runs") if r["id"] not in before]
+                if new and new[0]["state"] != "running":
+                    seen = new[0]["state"]
+                    break
+                time.sleep(0.5)
+            ok = seen == "unsure" and done.returncode == 2
+            results.append(ok)
+            print(f"{'ok  ' if ok else 'FAIL'} partial-{step[0]}: state={seen or 'missing'}, exit={done.returncode}")
+        # A killed wrapper whose process number now belongs to a newer process.
+        reused = work / "data" / "runs" / "check-20260101-000000-00000000000000ff.log"
+        reused.write_text("", "utf-8")
+        time.sleep(4)
+        other = subprocess.Popen([PY, "-c", "import time; time.sleep(60)"])
+        reused.write_text(f"[check] run: reused\n[check] pid {other.pid}\n[check] receipt\nworking\n", "utf-8")
+        seen = "missing"
+        for _ in range(30):
+            time.sleep(1)
+            found = [r for r in ask("/runs") if r["id"].endswith("00000000000000ff")]
+            if found:
+                seen = found[0]["state"]
+                if seen != "running":
+                    break
+        other.kill()
+        results.append(seen == "ended")
+        print(f"{'ok  ' if seen == 'ended' else 'FAIL'} reused-pid: state={seen} (want ended)")
         xdist = subprocess.run([PY, "-c", "import xdist"], capture_output=True).returncode == 0
         if xdist:
             results.append(run("good-tests-xdist", pytest + ["-n", "2", "test_good.py"], "passed", 0))

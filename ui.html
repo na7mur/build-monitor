@@ -114,7 +114,7 @@ function draw() {
     } else {
       const done = run.steps.filter(s => s.state === "done").length;
       bits.push(el("div", "big " + (run.state === "passed" ? "green" : "red"),
-        run.state === "passed" ? "✓ PASSED, the build is finished" : run.state === "stopped" ? "✗ STOPPED at " + run.step : "? Ended without a result"),
+        run.state === "passed" ? "✓ PASSED, the build is finished" : run.state === "stopped" ? "✗ STOPPED at " + run.step : run.state === "unsure" ? "? NOT PROVEN, do not count this as a pass" : "? Ended without a result"),
         bar(run.state === "passed" ? 1 : done / Math.max(1, run.steps.length)),
         el("div", "dim", `Finished ${clock(run.started + run.elapsed)}`));
     }
@@ -125,7 +125,7 @@ function draw() {
   // problems: always visible
   const p = [el("h2", "", "PROBLEMS")];
   const d = run && run.diagnosis;
-  if (d) p.push(el("div", "big red", "Failed at " + d.step), el("div", "", "Why: " + d.why), el("div", "yellow", "Do next: " + d.next), pre(d.lines));
+  if (d) p.push(el("div", "big red", run.state === "unsure" ? "Not proven" : "Failed at " + d.step), el("div", "", "Why: " + d.why), el("div", "yellow", "Do next: " + d.next), pre(d.lines));
   for (const a of data.alerts) p.push(el("div", "yellow", `⚠ ${a.text} Likely cause: ${a.cause}. ${a.fix}`));
   if (run && run.failed_tests.length) p.push(el("div", "red", "Failed tests:"), pre(run.failed_tests));
   else if (run && run.guessed.length) p.push(el("div", "red", "Failing (worked out from position, confirmed at the end):"), pre(run.guessed));

@@ -82,6 +82,26 @@ mod tests {
     }
 
     #[test]
+    fn an_error_only_summary_is_never_a_pass() {
+        assert_eq!(
+            fed(&["==== 1 error in 0.50s ====", "Done: all good"]).state,
+            State::Unsure
+        );
+        assert_eq!(
+            fed(&["4 passed in 1.00s", "1 error in 0.50s"]).verdict_from_log(),
+            State::Stopped
+        );
+    }
+
+    #[test]
+    fn an_unfinished_last_line_is_not_a_clean_end() {
+        let mut run = fed(&["5 passed in 1.00s"]);
+        assert_eq!(run.verdict_from_log(), State::Passed);
+        run.out.partial = b"Traceback".to_vec();
+        assert_eq!(run.verdict_from_log(), State::Ended);
+    }
+
+    #[test]
     fn done_after_a_failed_test_is_not_a_pass() {
         assert_eq!(
             fed(&["FAILED tests/a.py::t - boom", "Done: all good"]).state,
@@ -563,7 +583,7 @@ impl Run {
             return;
         }
         self.last_line = cut(text, 200).to_string();
-        if let Some(c) = re!(r"^collected (\d+) items?").captures(text) {
+        if let Some(c) = re!(r"^(?:collecting[ .]*)?collected (\d+) items?").captures(text) {
             self.expected = c[1].parse().unwrap_or(0);
         }
         // pytest -v ("file::test PASSED [ 12%]") and cargo test ("test name ... ok").
@@ -690,7 +710,7 @@ impl Run {
         if re!(r"^(?:PASS|FAIL)  ").is_match(line) {
             self.smoke += 1;
         }
-        if re!(r"\d+ (passed|failed)\b.* in [\d.]+s|^test result: ").is_match(line) {
+        if re!(r"\d+ (passed|failed)\b.* in [\d.]+s|^(?:=+ )?(?:\d+ [a-z]+, )*\d+ errors?(?:, \d+ [a-z]+)* in [\d.]+s|^test result: ").is_match(line) {
             if self.summary.len() >= 50 {
                 self.summary.remove(0);
             }
@@ -772,7 +792,7 @@ impl Run {
         // A "Done:" or a stop word printed inside a wrapped run is just output: the receipt decides.
         if self.state == State::Running && !self.receipted {
             self.state = state;
-            if state == State::Passed && self.tests_failed() > 0 {
+            if state == State::Passed && self.reports_failure() {
                 self.state = State::Unsure;
                 self.doubt = "The log says done, but tests failed in it.".into();
             }
@@ -878,20 +898,28 @@ impl Run {
 
     /// For a log nobody wraps: a pass only when its own last words are a clean test result.
     pub fn verdict_from_log(&self) -> State {
-        let bad = self.tests_failed() > 0
-            || self
-                .summary
-                .iter()
-                .any(|s| re!(r"\b[1-9]\d* (failed|errors?)\b|FAILED").is_match(s));
-        let clean_end = self.summary.last().is_some_and(|s| {
-            re!(r"\b[1-9]\d* passed\b").is_match(s)
-                && self.last_line.trim_matches(['=', ' ']) == s.as_str()
-        });
+        let bad = self.reports_failure();
+        // A line still being written may be the start of anything, so it is never a clean end.
+        let clean_end = self.out.partial.is_empty()
+            && self.err.partial.is_empty()
+            && self.summary.last().is_some_and(|s| {
+                re!(r"\b[1-9]\d* passed\b").is_match(s)
+                    && self.last_line.trim_matches(['=', ' ']) == s.as_str()
+            });
         match (bad, clean_end) {
             (true, _) => State::Stopped,
             (_, true) => State::Passed,
             _ => State::Ended,
         }
+    }
+
+    /// A failed test, or a result line that counts failures or errors.
+    fn reports_failure(&self) -> bool {
+        self.tests_failed() > 0
+            || self
+                .summary
+                .iter()
+                .any(|s| re!(r"\b[1-9]\d* (failed|errors?)\b|FAILED").is_match(s))
     }
 
     pub fn key_lines(&self) -> Vec<String> {

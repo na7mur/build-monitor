@@ -105,6 +105,12 @@ impl Incidents {
         {
             return None;
         }
+        // A report taken back does not stand for a later, real one: that is new again.
+        if let Some(i) = mine(&self.list, &category) {
+            if self.list[i]["withdrawn"] == true {
+                self.list.remove(i);
+            }
+        }
         let at = mine(&self.list, &category);
         let fresh = at.is_none();
         let mut item = at.map(|i| self.list[i].clone()).unwrap_or_else(|| {
@@ -167,6 +173,7 @@ impl Incidents {
             let item = &self.list[i];
             if item["run"] == run_id && item["reason"] == reason && item["severity"] != "resolved" {
                 self.list[i]["severity"] = json!("resolved");
+                self.list[i]["withdrawn"] = json!(true);
                 self.list[i]["reason"] = json!(format!("{reason} {note}"));
                 let item = self.list[i].clone();
                 self.save(&item, true);

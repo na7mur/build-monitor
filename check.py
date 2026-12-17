@@ -114,7 +114,7 @@ def marks() -> tuple:
     error = ask("/errors/latest").get("error") or {}
     stalls = {a["run"] + a["kind"] for a in ask("/view").get("alerts", []) if a["kind"] in ("hung", "slow", "ram")}
     ended = {r["id"]: r["state"] for r in ask("/runs") if r["state"] != "running"}
-    return error.get("id"), stalls, ended
+    return (error.get("id"), error.get("time", "")), stalls, ended
 
 
 def wait(minutes: float) -> int:
@@ -128,7 +128,8 @@ def wait(minutes: float) -> int:
         time.sleep(1)
         error, stalls, ended = marks()
         done = {k: v for k, v in ended.items() if k not in first[2]}
-        if error != first[0]:
+        # A withdrawn report leaves an older error (or none) as the latest: that is not news.
+        if error[0] and error[0] != first[0][0] and error[1] >= first[0][1]:
             found = ask("/errors/latest")["error"]
             print("\n".join([f"ERROR in {found.get('step')}: {found['reason']}", f"NEXT: {found.get('next')}"]
                             + found.get("lines", []) + [f"log: {found['log']}"]))

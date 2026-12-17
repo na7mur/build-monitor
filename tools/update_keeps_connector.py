@@ -109,6 +109,12 @@ try:
     update(2)                                   # the connector's file is now a copy moved aside last time
     # Nothing is running: the old connector must start the new program, not the copy it runs from.
     check(answers(mcp, 4), "update 2: the connector starts the monitor again and answers")
+    try:
+        with open(exe, "r+b"):
+            running = False             # nothing runs from the new file, so an older copy was started
+    except PermissionError:
+        running = True
+    check(running, "update 2: the monitor runs from the new file, not a copy moved aside")
     found = health() or {}
     check(found.get("version") == version, f"update 2: it started the new program ({found.get('version')}, want {version})")
 finally:

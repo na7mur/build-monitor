@@ -94,7 +94,8 @@ begin
   Result := Exec(ExpandConstant('{cmd}'), '/c tasklist /nh /fi "imagename eq spine.exe" | find /i "spine.exe"', '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
 end;
 
-// Asks Spine to quit.  A copy that does not is handled by CloseApplications and the rename below.
+// Asks Spine to quit.  A copy that does not is left running: the rename below still lets the install finish,
+// and the new monitor starts at the next sign-in.
 procedure StopSpine;
 var
   Code: Integer;

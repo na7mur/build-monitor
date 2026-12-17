@@ -494,7 +494,11 @@ impl Run {
         let out = self.out.read();
         // More output after the monitor gave up on it: it never ended.  Set before the lines are fed, so that a
         // last line among them still ends it.
-        if self.gave_up && (self.out.offset, self.err.offset) != before {
+        // A log that shrank was started over: that is not the old run speaking.
+        if self.out.offset < before.0 || self.err.offset < before.1 {
+            self.gave_up = false;
+        }
+        if self.gave_up && (self.out.offset > before.0 || self.err.offset > before.1) {
             self.gave_up = false;
             self.reopened = true;
             self.woke = true;

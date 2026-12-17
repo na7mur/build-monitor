@@ -561,8 +561,9 @@ impl Monitor {
                 && monitor_core::win::Process::query(run.wrapper).is_some_and(|p| {
                     p.alive() && could_have_written(p.usage().created, run.created)
                 });
-            let held =
-                run.receipted && (silent < 5.0 || alive || (run.wrapper == 0 && silent < 1800.0));
+            // One that wrote again after being given up on has a writer, whatever became of its wrapper.
+            let held = run.receipted
+                && (silent < 5.0 || alive || ((run.wrapper == 0 || run.woke) && silent < 1800.0));
             let over = if run.receipted { !held } else { over };
             // A receipt on disk is read on the next look; it must not be pre-empted here.
             if run.state != RunState::Running
@@ -582,7 +583,8 @@ impl Monitor {
                 }
             } else {
                 run.state = RunState::Ended;
-                if !run.quiet && silent < 900.0 && !self.incidents.failed(&run.id) {
+                // A reopened run only ends after half an hour, and must still be reported then.
+                if !run.quiet && (silent < 900.0 || run.woke) && !self.incidents.failed(&run.id) {
                     let mut lines = run.key_lines();
                     if lines.is_empty() {
                         lines = run.recent_lines();
@@ -600,7 +602,8 @@ impl Monitor {
                 }
             }
             run.ended = Some(run.last_output);
-            run.gave_up = true;
+            // A run its own words proved passed or failed is finished.
+            run.gave_up = run.state == RunState::Ended;
             let id = run.id.clone();
             if let Some(p) = report {
                 self.add_incident(&id, &key, &p, false);
@@ -1291,6 +1294,19 @@ mod reopen_tests {
         );
         go_quiet(&mut m, 2000.0);
         assert_eq!(state(&m), Some((RunState::Ended, true)));
+        assert!(
+            m.incidents.latest_error().is_some(),
+            "dying after waking is still reported"
+        );
+
+        // A log cleared and started over does not bring the old run back.
+        assert!(std::fs::write(&log, "x\n").is_ok());
+        m.read_logs();
+        assert_eq!(state(&m), Some((RunState::Ended, true)));
+        m.runs
+            .insert(key.clone(), Run::new(&log, Some(now() - 3600.0)));
+        m.read_logs();
+        go_quiet(&mut m, 300.0);
 
         // Ending for real among the new lines counts, and stays.
         write("Done: all rounds\n");

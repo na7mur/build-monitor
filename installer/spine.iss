@@ -103,6 +103,10 @@ var
   Window: HWND;
   I: Integer;
 begin
+  Exe := ExpandConstant('{app}\spine.exe');
+  // The monitor first: a window closed while it still runs would count as closed by the user.
+  if FileExists(Exe) then
+    Exec(Exe, '--stop', '', SW_HIDE, ewWaitUntilTerminated, Code);
   // The open window is a process of its own, and older versions do not close it on --stop.
   for I := 1 to 20 do
   begin
@@ -113,10 +117,8 @@ begin
     PostMessage(Window, $0010, 0, 0);
     Sleep(150);
   end;
-  Exe := ExpandConstant('{app}\spine.exe');
   if not FileExists(Exe) then
     exit;
-  Exec(Exe, '--stop', '', SW_HIDE, ewWaitUntilTerminated, Code);
   // Give the service up to six seconds to leave.  Connectors are spine.exe too and stay, so it is the service's
   // own mark that is watched, not the program name.  A copy without one is covered by the rename below.
   for I := 1 to 30 do

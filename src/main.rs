@@ -364,10 +364,6 @@ fn main() {
         None => saved.into_iter().chain([first]).find(|&p| ours(p)),
     };
     if wanted("--stop") {
-        // A side copy on a chosen port must not close the everyday windows.
-        if fixed.is_none() {
-            monitor_core::gdi::shut("SpineWindow");
-        }
         if let Some(port) = running {
             if let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) {
                 let _ = write!(
@@ -376,6 +372,11 @@ fn main() {
                 );
                 let _ = s.read(&mut [0; 64]);
             }
+        }
+        // The windows go after the monitor: one closing while it still runs would count as closed by the user.
+        // A side copy on a chosen port must not close the everyday windows.
+        if fixed.is_none() {
+            monitor_core::gdi::shut("SpineWindow");
         }
         return;
     }

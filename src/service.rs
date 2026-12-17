@@ -899,8 +899,11 @@ impl Monitor {
                     .find(|t| t["key"] == key.as_str())
                     .and_then(|t| t["title"].as_str())
                     .unwrap_or("");
-                // The whole key: two tasks must never share a title, or the second window would give way.
-                let title = format!("Spine \u{b7} {} \u{b7} {key}", clean_names(label));
+                // A mark made from the whole key: two tasks must never share a title, or one window would give way.
+                let mark = key.bytes().fold(0x811C_9DC5_u32, |h, b| {
+                    (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
+                });
+                let title = format!("Spine \u{b7} {} \u{b7} {mark:08x}", clean_names(label));
                 (key, place, title)
             })
             .collect()

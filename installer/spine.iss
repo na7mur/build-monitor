@@ -1,6 +1,6 @@
 ; Spine. Copyright (c) 2026 Red CodeK, part of Spine. All rights reserved.
 ; Proprietary: no copying, redistribution, derivative works or AI training without written permission. See LICENSE.
-#define Version "0.6.1"
+#define Version "0.6.2"
 #define Brand "Red CodeK"
 
 [Setup]
@@ -34,8 +34,10 @@ OutputBaseFilename=Spine-Setup
 Compression=lzma2/max
 SolidCompression=yes
 ArchitecturesAllowed=x64compatible
-; Whatever holds Spine's files is closed without asking, and started again below.
-CloseApplications=force
+; Nothing is ever closed by force.  Claude runs "spine.exe --mcp" as its connector and does not start it again,
+; so it must live through an update: PrepareToInstall moves the old program aside and the connector runs on from
+; there until Claude itself is restarted.  The window and the service are asked to quit.
+CloseApplications=no
 RestartApplications=no
 
 [Messages]
@@ -78,12 +80,11 @@ Filename: "{app}\spine.exe"; Parameters: "--disconnect-claude"; Flags: waituntil
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\__pycache__"
-Type: files; Name: "{app}\spine.exe.old"
+Type: files; Name: "{app}\spine.exe*.old"
 Type: files; Name: "{app}\connected.txt"
 
 [Code]
 var
-  WasRunning: Boolean;
   WindowWasOpen: Boolean;
 
 function IsRunning: Boolean;
@@ -115,12 +116,29 @@ begin
   if not FileExists(Exe) then
     exit;
   Exec(Exe, '--stop', '', SW_HIDE, ewWaitUntilTerminated, Code);
-  // A process takes a moment to let go of its file: give it up to six seconds.
+  // Give the service up to six seconds to leave.  Connectors are spine.exe too and stay, so it is the service's
+  // own mark that is watched, not the program name.  A copy without one is covered by the rename below.
   for I := 1 to 30 do
   begin
     Sleep(200);
-    if not IsRunning then
+    if not CheckForMutexes('Local\SpineMonitor') then
       break;
+  end;
+end;
+
+// A name no earlier copy has: a connector from two updates ago may still be running from its own.
+function Aside(Exe: String): String;
+var
+  I: Integer;
+  Stamp: String;
+begin
+  Stamp := Exe + '.' + GetDateTimeString('yyyymmddhhnnss', #0, #0);
+  Result := Stamp + '.old';
+  I := 1;
+  while FileExists(Result) do
+  begin
+    Result := Stamp + '-' + IntToStr(I) + '.old';
+    I := I + 1;
   end;
 end;
 
@@ -128,15 +146,15 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Exe: String;
 begin
-  WasRunning := FileExists(ExpandConstant('{app}\spine.exe')) and IsRunning;
   WindowWasOpen := FindWindowByClassName('SpineWindow') <> 0;
   StopSpine;
   // Whatever still holds it, a running program can be renamed: the install never stops on it.
   Exe := ExpandConstant('{app}\spine.exe');
-  DeleteFile(Exe + '.old');
-  if FileExists(Exe) and not DeleteFile(Exe) then
-    RenameFile(Exe, Exe + '.old');
+  // Copies moved aside earlier go once nothing runs from them; one still in use simply stays.
+  DelTree(Exe + '*.old', False, True, False);
   Result := '';
+  if FileExists(Exe) and not DeleteFile(Exe) and not RenameFile(Exe, Aside(Exe)) then
+    Result := 'Spine could not move its old program aside. Restart the PC and run this again.';
 end;
 
 // The logo's five bars, which fill one after another while the files are copied.
@@ -245,6 +263,7 @@ begin
     Exec(ExpandConstant('{cmd}'), '/c taskkill /f /im spine.exe', '', SW_HIDE, ewWaitUntilTerminated, Code);
     Sleep(300);
   end;
+  DelTree(Exe + '*.old', False, True, False);
   RemoveDir(ExpandConstant('{app}'));
 end;
 

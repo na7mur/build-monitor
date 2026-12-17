@@ -94,6 +94,8 @@ fn desktop_configs() -> Vec<PathBuf> {
 /// JSON is never touched, and the first change keeps a copy beside it.
 fn edit_config(file: &Path, entry: Option<&serde_json::Value>) -> bool {
     let text = std::fs::read_to_string(file).unwrap_or_default();
+    let had = text.trim_start_matches('\u{feff}').trim();
+    let had = serde_json::from_str::<serde_json::Value>(had).ok();
     let trimmed = text.trim_start_matches('\u{feff}').trim();
     let Ok(mut config) =
         serde_json::from_str::<serde_json::Value>(if trimmed.is_empty() { "{}" } else { trimmed })
@@ -123,6 +125,10 @@ fn edit_config(file: &Path, entry: Option<&serde_json::Value>) -> bool {
             }
         }
     }
+    // Every update connects again: a file that already says this is left alone.
+    if had.as_ref() == Some(&config) {
+        return true;
+    }
     let backup = file.with_extension("json.spine-backup");
     if !text.is_empty() && !backup.exists() && std::fs::write(&backup, &text).is_err() {
         return false;
@@ -147,6 +153,18 @@ fn ours(folder: &Path) -> bool {
         .any(|f| std::fs::read_to_string(folder.join(f)).is_ok_and(|t| t.contains("Red CodeK")))
 }
 
+/// Claude Code already has the "spine" server, pointing at this program.
+fn registered(file: &Path, server: &Path) -> bool {
+    std::fs::read_to_string(file)
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .is_some_and(|c| {
+            let spine = &c["mcpServers"]["spine"];
+            spine["command"].as_str().map(Path::new) == Some(server)
+                && spine["args"] == serde_json::json!(["--mcp"])
+        })
+}
+
 /// `app` is Spine's install folder.  Returns false when something could not be done.
 pub fn connect(app: &Path, remove: bool) -> bool {
     let marker = app.join("connected.txt");
@@ -160,8 +178,11 @@ pub fn connect(app: &Path, remove: bool) -> bool {
         let _ = std::fs::write(&marker, "Claude desktop");
         return connected_desktop;
     }
+    let server = app.join("spine.exe");
+    // Registered already: removing and adding again would leave a moment with no connector.
+    let there = !remove && registered(&env("USERPROFILE").join(".claude.json"), &server);
     let program = claude();
-    if let Some(program) = &program {
+    if let Some(program) = program.as_ref().filter(|_| !there) {
         let args = ["mcp", "remove", "--scope", "user", "spine"].map(std::ffi::OsStr::new);
         quiet(program, &args);
     }
@@ -188,7 +209,9 @@ pub fn connect(app: &Path, remove: bool) -> bool {
         env("LOCALAPPDATA").join("Spine").display()
     );
     ok &= std::fs::write(skills.join("spine-indicator").join("app.txt"), paths).is_ok();
-    let server = app.join("spine.exe");
+    if there {
+        return ok;
+    }
     ok && program.is_some_and(|program| {
         let mut args: Vec<&std::ffi::OsStr> = ["mcp", "add", "--scope", "user", "spine", "--"]
             .map(std::ffi::OsStr::new)
@@ -225,6 +248,21 @@ mod tests {
         let added = read().unwrap_or_default();
         assert_eq!(added["mcpServers"]["spine"]["command"], "python");
         assert_eq!(added["preferences"]["a"], 1);
+        // Connecting again with the same entry writes nothing.
+        let packed = serde_json::to_string(&added).unwrap_or_default();
+        assert!(std::fs::write(&file, &packed).is_ok());
+        assert!(edit_config(
+            &file,
+            Some(&serde_json::json!({"command": "python"}))
+        ));
+        assert_eq!(std::fs::read_to_string(&file).unwrap_or_default(), packed);
+        let server = Path::new("x").join("spine.exe");
+        let entry =
+            serde_json::json!({"mcpServers": {"spine": {"command": &server, "args": ["--mcp"]}}});
+        assert!(std::fs::write(&file, entry.to_string()).is_ok());
+        assert!(registered(&file, &server));
+        assert!(!registered(&file, Path::new("other")));
+        assert!(std::fs::write(&file, &packed).is_ok());
         assert!(edit_config(&file, None));
         let removed = read().unwrap_or_default();
         assert!(removed["mcpServers"]["spine"].is_null());

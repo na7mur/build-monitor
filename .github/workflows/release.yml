@@ -41,6 +41,9 @@ jobs:
           # Nothing is released unless every way of reporting a false pass is still closed.
           python tools\no_false_pass.py
           if ($LASTEXITCODE) { exit 1 }
+          # Nothing is released that would break an attached Claude connector on update.
+          python tools\update_keeps_connector.py
+          if ($LASTEXITCODE) { exit 1 }
       - name: Make the installer and the zip
         shell: pwsh
         run: |

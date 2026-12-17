@@ -19,6 +19,8 @@ cargo build --offline --release -q
 step "program"
 python -m unittest -q test_spine
 step "script tests"
+python tools/update_keeps_connector.py target/release/spine.exe target/old/spine.exe
+step "update keeps the connector"
 mkdir -p out
 "$LOCALAPPDATA/Programs/Inno Setup 6/ISCC.exe" //Q installer/spine.iss
 step "installer files"

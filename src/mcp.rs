@@ -254,6 +254,20 @@ fn plan(folder: &Path) -> Result<Value, String> {
     Ok(json!({"commands": commands, "not_covered": uncovered}))
 }
 
+/// The program to start the monitor with.  An update moves the running connector's file aside, so this is always
+/// the "spine.exe" now in its folder, never an older copy.
+fn installed(running: PathBuf) -> PathBuf {
+    let aside = running.extension().is_some_and(|e| e == "old");
+    if aside {
+        running.with_file_name("spine.exe")
+    } else {
+        running
+    }
+}
+
+// An update leaves connectors running (see the installer), so an older one talks to a newer monitor until Claude
+// restarts.  Only add to what the monitor answers; never rename or remove what a connector reads.
+
 // ---- the tools --------------------------------------------------------------------------------------------------
 
 impl Mcp {
@@ -286,7 +300,7 @@ impl Mcp {
         if ours() {
             return true;
         }
-        if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe) = std::env::current_exe().ok().map(installed) {
             let _ = Command::new(exe)
                 .arg("--background")
                 .creation_flags(NO_WINDOW)
@@ -430,7 +444,8 @@ impl Mcp {
         while now() < end {
             std::thread::sleep(Duration::from_secs(2));
             let (_, _, new_stalls, new_running, newest) = look();
-            if newest["id"] != latest["id"] {
+            // A withdrawn report makes an older error the latest one: that is not news.
+            if newest["id"] != latest["id"] && newest["time"].as_str() >= latest["time"].as_str() {
                 return woke("error", self.failure(&newest));
             }
             let finished = self

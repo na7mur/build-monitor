@@ -101,7 +101,7 @@ impl Incidents {
                 category = other.to_string();
             }
         } else if ["warning", "tests", "compile"].contains(&category.as_str())
-            && mine(&self.list, "stopped").is_some()
+            && mine(&self.list, "stopped").is_some_and(|i| self.list[i]["severity"] != "resolved")
         {
             return None;
         }
@@ -159,6 +159,26 @@ impl Incidents {
                 s(&item, "reason").to_string(),
             )
         })
+    }
+
+    /// Takes back a report that turned out wrong.  Only when it still says exactly that.
+    pub fn withdraw(&mut self, run_id: &str, reason: &str, note: &str) {
+        for i in 0..self.list.len() {
+            let item = &self.list[i];
+            if item["run"] == run_id && item["reason"] == reason && item["severity"] != "resolved" {
+                self.list[i]["severity"] = json!("resolved");
+                self.list[i]["reason"] = json!(format!("{reason} {note}"));
+                let item = self.list[i].clone();
+                self.save(&item, true);
+            }
+        }
+    }
+
+    /// The run already has an error reported.
+    pub fn failed(&self, run_id: &str) -> bool {
+        self.list
+            .iter()
+            .any(|i| i["run"] == run_id && i["severity"] == "error")
     }
 
     pub fn latest_error(&self) -> Option<&Value> {

@@ -377,6 +377,12 @@ pub struct Run {
     asserts: Vec<String>,
     /// Found already old: log it without popping up.
     pub quiet: bool,
+    /// Ended only because the log went quiet, not by a receipt or a last line: more output reopens it.
+    pub gave_up: bool,
+    /// The last read reopened it.  Taken by the monitor.
+    pub reopened: bool,
+    /// It has been reopened before, so a short silence no longer ends it.
+    pub woke: bool,
     /// The name of a command run through check.py: its own past times give the estimate.
     pub task: Option<String>,
     pub project: Option<String>,
@@ -455,6 +461,9 @@ impl Run {
             final_said: (String::new(), String::new()),
             asserts: vec![],
             quiet: false,
+            gave_up: false,
+            reopened: false,
+            woke: false,
             task: None,
             project: None,
             extra: vec![],
@@ -480,8 +489,19 @@ impl Run {
     }
 
     pub fn read(&mut self, h: &History, now: f64) -> bool {
+        let before = (self.out.offset, self.err.offset);
         let err = self.err.read();
         let out = self.out.read();
+        // More output after the monitor gave up on it: it never ended.  Set before the lines are fed, so that a
+        // last line among them still ends it.
+        if self.gave_up && (self.out.offset, self.err.offset) != before {
+            self.gave_up = false;
+            self.reopened = true;
+            self.woke = true;
+            self.quiet = false;
+            self.state = State::Running;
+            self.ended = None;
+        }
         let stamp = [&self.out.path, &self.err.path]
             .iter()
             .filter_map(|p| {

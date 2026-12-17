@@ -181,6 +181,8 @@ fn tidy(data: &Path) {
     }
 }
 
+const GAVE_UP: &str = "The run stopped without saying it finished (closed, killed or crashed).";
+
 #[derive(Default)]
 struct Github {
     /// The run typed into the box, or the one being followed by itself.
@@ -420,9 +422,15 @@ impl Monitor {
             let Some(run) = self.runs.get_mut(&key) else {
                 continue;
             };
-            let was = run.state;
+            let mut was = run.state;
             let first = run.backlog;
             any |= run.read(&self.history, now());
+            if std::mem::take(&mut run.reopened) {
+                was = RunState::Running; // so that ending again in this same read still counts
+                self.incidents
+                    .withdraw(&run.id, GAVE_UP, "(it was still running)");
+                any = true;
+            }
             let pending = std::mem::take(&mut run.pending);
             let (id, quiet, state) = (run.id.clone(), first && run.quiet, run.state);
             for p in &pending {
@@ -545,7 +553,8 @@ impl Monitor {
             };
             let silent = at - run.last_output;
             // Over: nothing is running, or the log has been quiet for half an hour.
-            let over = (tree.is_empty() && silent > 120.0) || silent > 1800.0;
+            // A run that has spoken again after being given up on gets the half hour.
+            let over = (tree.is_empty() && silent > 120.0 && !run.woke) || silent > 1800.0;
             // A wrapped run ends with its receipt; without one only the death of the wrapper ends it.
             // Windows gives a dead process's number to a new one: only one older than the log is the wrapper.
             let alive = run.wrapper != 0
@@ -573,7 +582,7 @@ impl Monitor {
                 }
             } else {
                 run.state = RunState::Ended;
-                if !run.quiet && silent < 900.0 {
+                if !run.quiet && silent < 900.0 && !self.incidents.failed(&run.id) {
                     let mut lines = run.key_lines();
                     if lines.is_empty() {
                         lines = run.recent_lines();
@@ -583,7 +592,7 @@ impl Monitor {
                         category: "stopped".into(),
                         severity: "error".into(),
                         step: run.current_stage(),
-                        reason: "The run stopped without saying it finished (closed, killed or crashed).".into(),
+                        reason: GAVE_UP.into(),
                         next: "Start it again; if it happens twice, paste this to Claude.".into(),
                         lines,
                         resolve: None,
@@ -591,6 +600,7 @@ impl Monitor {
                 }
             }
             run.ended = Some(run.last_output);
+            run.gave_up = true;
             let id = run.id.clone();
             if let Some(p) = report {
                 self.add_incident(&id, &key, &p, false);
@@ -1226,5 +1236,69 @@ mod reuse_tests {
     fn a_process_started_after_the_log_is_a_reused_number() {
         assert!(could_have_written(99.0, 100.0));
         assert!(!could_have_written(160.0, 100.0));
+    }
+}
+
+#[cfg(test)]
+mod reopen_tests {
+    use super::*;
+
+    /// A long benchmark that pauses is "Ended", then writes again: it must be followed again.
+    #[test]
+    fn a_log_marked_ended_is_followed_again_when_it_grows() {
+        let data = std::env::temp_dir().join(format!("spine-reopen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        assert!(std::fs::create_dir_all(&data).is_ok());
+        let log = data.join("bench.log");
+        assert!(std::fs::write(&log, "round 1\n").is_ok());
+        let mut m = Monitor::new(Paths { data: data.clone() }, false, false);
+        let key = log.to_string_lossy().to_string();
+        m.runs
+            .insert(key.clone(), Run::new(&log, Some(now() - 3600.0)));
+        let go_quiet = |m: &mut Monitor, seconds: f64| {
+            if let Some(run) = m.runs.get_mut(&key) {
+                run.last_output = now() - seconds;
+            }
+            m.check(Sample::default());
+        };
+        let state = |m: &Monitor| m.runs.get(&key).map(|r| (r.state, r.ended.is_some()));
+        let write = |text: &str| {
+            let added = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&log)
+                .and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes()));
+            assert!(added.is_ok());
+        };
+
+        m.read_logs();
+        go_quiet(&mut m, 300.0);
+        assert_eq!(state(&m), Some((RunState::Ended, true)));
+        assert!(m.incidents.latest_error().is_some());
+
+        write("round 2\n");
+        m.read_logs();
+        assert_eq!(state(&m), Some((RunState::Running, false)));
+        assert!(
+            m.incidents.latest_error().is_none(),
+            "the report is taken back"
+        );
+
+        go_quiet(&mut m, 300.0);
+        assert_eq!(
+            state(&m),
+            Some((RunState::Running, false)),
+            "a pause no longer ends it"
+        );
+        go_quiet(&mut m, 2000.0);
+        assert_eq!(state(&m), Some((RunState::Ended, true)));
+
+        // Ending for real among the new lines counts, and stays.
+        write("Done: all rounds\n");
+        m.read_logs();
+        assert_eq!(state(&m), Some((RunState::Passed, true)));
+        write("trailing line\n");
+        m.read_logs();
+        assert_eq!(state(&m), Some((RunState::Passed, true)));
+        let _ = std::fs::remove_dir_all(&data);
     }
 }

@@ -1,0 +1,126 @@
+# Spine. Copyright (c) 2026 Red CodeK and na7mur. All rights reserved.
+# Proprietary: no copying, redistribution, derivative works or AI training without written permission. See LICENSE.
+"""A connector that is attached while Spine updates must still answer afterwards.
+
+  python tools/update_keeps_connector.py [new spine.exe] [old spine.exe]
+
+Does to a throwaway folder what the installer does (stop, move the old program aside, copy the new one, start),
+twice, with one `spine.exe --mcp` attached throughout.  Uses its own port and data folder; the installed Spine is
+not touched.
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+NEW = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / "target" / "release" / "spine.exe").resolve()
+OLD = Path(sys.argv[2] if len(sys.argv) > 2 else NEW).resolve()
+PORT = "8792"
+work = Path(tempfile.mkdtemp(prefix="spine-update-"))
+app = work / "app"
+app.mkdir()
+exe = app / "spine.exe"
+env = dict(os.environ, SPINE_PORT=PORT, SPINE_DATA=str(work / "data"))
+env.pop("SPINE_DEMO", None)
+failures = []
+
+
+def check(ok, what):
+    print(("ok   " if ok else "FAIL ") + what)
+    if not ok:
+        failures.append(what)
+
+
+def health():
+    try:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(f"http://127.0.0.1:{PORT}/health", timeout=2) as r:
+            return json.load(r)
+    except OSError:
+        return None
+
+
+def wait(up):
+    for _ in range(50):
+        if bool(health()) == up:
+            return True
+        time.sleep(0.2)
+    return False
+
+
+def stop():
+    subprocess.run([str(exe), "--stop"], env=env, timeout=30)
+    return wait(False)
+
+
+def start():
+    subprocess.Popen([str(exe), "--background", "--quiet"], env=env)
+    return wait(True)
+
+
+def ask(mcp, number, method, params=None):
+    mcp.stdin.write(json.dumps({"jsonrpc": "2.0", "id": number, "method": method, "params": params or {}}) + "\n")
+    mcp.stdin.flush()
+    line = mcp.stdout.readline()
+    return json.loads(line)["result"] if line else {}
+
+
+def answers(mcp, number):
+    result = ask(mcp, number, "tools/call", {"name": "build_status", "arguments": {}})
+    return mcp.poll() is None and result.get("isError") is False
+
+
+def update(round_):
+    """The installer's steps, in its order."""
+    check(stop(), f"update {round_}: the old monitor stopped")
+    for old in app.glob("spine.exe*.old"):
+        try:
+            old.unlink()
+        except OSError:
+            pass                        # a connector still runs from it
+    try:
+        exe.unlink()
+    except OSError:
+        exe.rename(app / f"spine.exe.{round_}.old")
+    shutil.copy2(NEW, exe)
+
+
+iss = (ROOT / "installer" / "spine.iss").read_text("utf-8")
+check("\nCloseApplications=no" in iss, "the installer closes nothing by force")
+
+shutil.copy2(OLD, exe)
+mcp = None
+try:
+    check(start(), "the monitor started")
+    mcp = subprocess.Popen([str(exe), "--mcp"], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8")
+    ask(mcp, 1, "initialize", {"protocolVersion": "2024-11-05"})
+    check(answers(mcp, 2), "the connector answers before the update")
+    version = subprocess.run([str(NEW), "--version"], capture_output=True, text=True, timeout=30).stdout.strip()
+
+    update(1)
+    check(start(), "update 1: the new monitor started")
+    check(answers(mcp, 3), "update 1: the same connector still answers")
+
+    update(2)                                   # the connector's file is now a copy moved aside last time
+    # Nothing is running: the old connector must start the new program, not the copy it runs from.
+    check(answers(mcp, 4), "update 2: the connector starts the monitor again and answers")
+    found = health() or {}
+    check(found.get("version") == version, f"update 2: it started the new program ({found.get('version')}, want {version})")
+finally:
+    if mcp:
+        mcp.stdin.close()
+        try:
+            mcp.wait(10)
+        except subprocess.TimeoutExpired:
+            mcp.kill()
+    stop()
+    time.sleep(0.5)
+    shutil.rmtree(work, ignore_errors=True)
+
+print("FAILED: " + "; ".join(failures) if failures else "the connector survives updates")
+sys.exit(1 if failures else 0)

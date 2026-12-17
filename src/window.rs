@@ -389,7 +389,11 @@ fn banner(s: &State) -> (u32, String) {
         .find(|x| x["id"] == id)
         .map(|x| named(&x["title"]));
     let what = if job.is_object() {
-        named(&job["title"])
+        job["title"]
+            .as_str()
+            .filter(|x| !x.is_empty())
+            .unwrap_or("untitled job")
+            .to_string()
     } else {
         "no to-do list yet".to_string()
     };
@@ -409,10 +413,12 @@ fn frame(c: &Canvas, s: &State) {
     let accent = task["colour"].as_u64().map(|x| x as u32);
     let (band, words) = banner(s);
     c.fill(0.0, 0.0, w, 22.0, 0.0, band);
-    let ink = if band == gdi::LINE {
-        gdi::TEXT
-    } else {
+    // Dark words on a light band, light words on a dark one.
+    let (r, g, b) = ((band >> 16) & 255, (band >> 8) & 255, band & 255);
+    let ink = if (r * 299 + g * 587 + b * 114) / 1000 > 140 {
         gdi::BG
+    } else {
+        gdi::TEXT
     };
     c.text((24.0, 11.0), &short(&words, 52), 13.0, ink, true, true);
     c.text((24.0, 36.0), "Spine", 24.0, gdi::TEXT, true, true);
@@ -1110,7 +1116,7 @@ fn press(window: HANDLE, s: &mut State, x: f32, y: f32) {
         {
             s.session = id;
         }
-    } else if (22.0..46.0).contains(&y) {
+    } else if (22.0..48.0).contains(&y) {
         if x > w - 52.0 {
             step_history(s, false);
         } else if x > w - 90.0 {

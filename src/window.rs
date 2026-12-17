@@ -415,7 +415,16 @@ fn frame(c: &Canvas, s: &State) {
         picked.unwrap_or_else(|| "That session has closed".to_string())
     };
     for (r, words, on) in [
-        (PICKER, format!("{} \u{25be}", short(&session, 30)), s.menu),
+        (
+            PICKER,
+            // A task's window has nothing to pick.
+            if s.task.is_some() {
+                session.clone()
+            } else {
+                format!("{} \u{25be}", short(&session, 30))
+            },
+            s.menu,
+        ),
         (PIN, "On top".into(), s.pinned),
         (POPOUT, "Pop out".into(), false),
     ] {
@@ -635,7 +644,7 @@ fn job_card(c: &Canvas, job: &Value) {
     let percent = job["percent"].as_f64().unwrap_or(0.0) as f32;
     bar(
         c,
-        132.0,
+        160.0,
         percent,
         if done == total { gdi::GREEN } else { gdi::BLUE },
     );
@@ -643,6 +652,35 @@ fn job_card(c: &Canvas, job: &Value) {
         .as_str()
         .unwrap_or(if done == total { "All done" } else { "" });
     c.text((42.0, 194.0), &short(now, 54), 13.0, gdi::DIM, false, true);
+}
+
+/// A to-do list, step by step.
+fn steps_of(c: &Canvas, job: &Value, mut y: f32) {
+    let steps = job["steps"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    // Around the one being worked on, when they do not all fit.
+    let now = steps.iter().position(|x| x["state"] == "now").unwrap_or(0);
+    let from = now.saturating_sub(4).min(steps.len().saturating_sub(11));
+    for item in steps.iter().skip(from).take(11) {
+        let kind = item["state"].as_str().unwrap_or("");
+        match kind {
+            "done" => c.tick_mark(26.0, y, gdi::GREEN),
+            "now" => c.fill(28.0, y - 4.0, 8.0, 8.0, 4.0, gdi::BLUE),
+            _ => c.fill(28.0, y - 4.0, 8.0, 8.0, 4.0, gdi::LINE),
+        }
+        let ink = if kind == "todo" { gdi::DIM } else { gdi::TEXT };
+        c.text(
+            (48.0, y),
+            &short(item["name"].as_str().unwrap_or(""), 44),
+            14.0,
+            ink,
+            false,
+            true,
+        );
+        y += 24.0;
+    }
 }
 
 /// A running build with no time to measure against.
@@ -699,6 +737,10 @@ fn main_page(c: &Canvas, s: &State) {
         118.0
     };
     let run = &s.view["run"];
+    // A task that is not building has no result to show: its to-do list is what is going on.
+    if s.online && s.task.is_some() && run.is_null() && job.is_object() {
+        return steps_of(c, job, top + 6.0);
+    }
     let state = run["state"].as_str().unwrap_or("");
     let (tone, title) = match state {
         _ if !s.online => (gdi::DIM, "Not running"),

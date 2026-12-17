@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import time
 import re
 from pathlib import Path
 
@@ -74,6 +75,16 @@ def save(path: Path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
     spare = path.with_name(path.name + f".{os.getpid()}.tmp")
     spare.write_text(json.dumps(value, separators=(",", ":")), "utf-8")
+    replace(spare, path)
+
+
+def replace(spare: Path, path: Path):
+    """os.replace, tried again: Windows refuses it while another process has the target open."""
+    for wait in range(1, 10):
+        try:
+            return os.replace(spare, path)
+        except PermissionError:
+            time.sleep(wait / 100)
     os.replace(spare, path)
 
 

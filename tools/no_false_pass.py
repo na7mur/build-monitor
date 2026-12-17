@@ -109,6 +109,10 @@ def main():
             run("swallowed-crash-verbose", crash("m.py", "-v"), "unsure", 2),
             run("swallowed-crash-quiet", crash("n.py", "-q"), "unsure", 2),
             run("version-flag-elsewhere", [PY, put("o.py", "print('no tests here')"), "&&", "pytest", "-h"], "passed", 0),
+            run("swallowed-compile-error", script("q.py", "print('error[E0308]: mismatched types')"), "unsure", 2),
+            run("second-session-dies", script("r.py", "import subprocess,sys\n"
+                "for a in (['-q', 'test_good.py'], ['test_quit.py']):\n"
+                "    subprocess.run([sys.executable, '-m', 'pytest', '-p', 'no:cacheprovider', *a])\n"), "unsure", 2),
             run("error-only-summary", script("p.py", "print('1 error in 0.10s'); print('Done: fine')"), "unsure", 2),
         ]
         # A partial `affected` run: one changed file has a rule, the other has none.

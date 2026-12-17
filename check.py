@@ -232,7 +232,7 @@ def plan(folder: str) -> dict:
         if not found:
             uncovered.append(name)
     if tests:
-        commands.append("python -m pytest -q " + " ".join(f'"{t}"' for t in dict.fromkeys(tests)))
+        commands.append("python -m pytest --verbosity=0 " + " ".join(f'"{t}"' for t in dict.fromkeys(tests)))
     if uncovered and config.get("full"):
         commands, uncovered = [config["full"]], []
     return {"commands": list(dict.fromkeys(commands)), "not_covered": uncovered[:20]}
@@ -284,22 +284,14 @@ def run_affected(folder: str) -> int:
         # A run of everything that is needed is a pass when each command is; an uncovered file never is.
         partial = note if todo["not_covered"] else ""
         # The commands are the project owner's own, from .spine.json, so they run through the shell.
-        code = run_watched(folder, command, "affected", partial=partial, more=True)
-        if note and not partial:
-            remember_partial(folder, "affected", note)
+        # `sticky` is saved before the command starts, so a killed one cannot resume into a full pass.
+        code = run_watched(folder, command, "affected", partial=partial, more=True, sticky=note)
         if code:
             return code
     if todo["not_covered"]:
         print("Incomplete: run the full check, some changed files are not covered.")
         return 2                                    # passing part of it is not passing
     return 0
-
-
-def remember_partial(folder: str, name: str, note: str):
-    """A later resume of this one command must not read as the whole set passing."""
-    key = f"{Path(folder).resolve()}|{name}"
-    if entry := checkpoints().get(key):
-        save_checkpoint(key, dict(entry, partial=note))
 
 
 def from_monitor(log_name: str) -> dict | None:
@@ -320,7 +312,10 @@ def tree_state(folder: str) -> str:
     """A fingerprint of the code as it is now; empty outside git.  Finished steps only count while it is the same."""
     out = b""
     for args in (["rev-parse", "HEAD"], ["status", "--porcelain"], ["diff", "HEAD"]):
-        done = subprocess.run(["git", "-C", folder, *args], capture_output=True)
+        try:
+            done = subprocess.run(["git", "-C", folder, *args], capture_output=True)
+        except OSError:
+            return ""                               # no git on this PC
         if done.returncode:
             return ""
         out += done.stdout
@@ -340,9 +335,12 @@ def save_checkpoint(key: str, entry: dict):
     saved.pop(key, None)
     saved[key] = entry
     DATA.mkdir(parents=True, exist_ok=True)
-    spare = DATA / "checkpoints.tmp"
-    spare.write_text(json.dumps(dict(list(saved.items())[-40:]), indent=1), "utf-8")
-    os.replace(spare, DATA / "checkpoints.json")
+    spare = DATA / f"checkpoints.{os.getpid()}.tmp"
+    try:
+        spare.write_text(json.dumps(dict(list(saved.items())[-40:]), indent=1), "utf-8")
+        slowness.replace(spare, DATA / "checkpoints.json")
+    except OSError:
+        spare.unlink(missing_ok=True)               # losing resume data must not change the run's outcome
 
 
 def reached(log: Path) -> tuple[list[str], list[str]]:
@@ -394,8 +392,8 @@ def resume(folder: str, name: str = "", dry: bool = False) -> int:
     if dry:
         return 0
     partial = "Only the unfinished part ran. Run the whole check once." if done or command != entry["command"] else ""
-    partial = partial or entry.get("partial", "")
-    return run_watched(here, command, entry.get("name", ""), done, key, partial=partial)
+    sticky = entry.get("sticky", "")
+    return run_watched(here, command, entry.get("name", ""), done, key, partial=partial or sticky, sticky=sticky)
 
 
 def tail(path: Path, lines: int = 12) -> list[str]:
@@ -415,6 +413,10 @@ PYTEST_END = re.compile(r"^(?:=+ )?((?:\d+ [a-z ]+?(?:, )?)+|no tests ran) in [\
 PYTEST_LISTED = re.compile(r"^(?:=+ )?(?:(?:\d+/)?\d+ tests? collected|no tests collected)\b.* in [\d.]+s")
 # pytest -q has no header: its progress line is all that says a session began.
 DOTS = re.compile(r"^(?=[.FE]|[sxX]+[.FE])[.FsxXE]+(?:\s+\[\s*\d+%\])?$")
+# Another tool's own words for "this failed", for when a script drops its exit code.
+FAILURE = re.compile(r"^error(?:\[E\d+\])?:|^npm ERR!|^error TS\d+|: (?:fatal )?error (?:TS|CS|C|LNK|MSB)\d+|^--- FAIL:"
+                     r"|^Tests:\s+\d+ failed|^Build FAILED|^FAILURE: Build failed|^BUILD FAILED|FullyQualifiedErrorId"
+                     r"|^FAIL \[|^Summary \[.*\b[1-9]\d* failed")
 EXECUTED = ("passed", "failed", "error", "errors", "xfailed", "xpassed")
 
 
@@ -431,7 +433,8 @@ def unlisted_tools(command: str) -> list[str]:
 def doubt(log: Path, command: str) -> str:
     """Why an exit code of 0 does not prove the tests passed; empty when nothing speaks against it."""
     collected = results = executed = deselected = summaries = cargo_started = cargo_ended = unit_total = unit_ends = 0
-    sessions = closed = 0
+    open_session = False                            # a pytest session with no result line yet
+    orphaned = False
     from_collect = failed = unfinished = False
     for path in (log, log.with_suffix(".err")):
         dots = False                                # a progress line with no result after it yet
@@ -440,6 +443,7 @@ def doubt(log: Path, command: str) -> str:
             with open(path, "rb") as f:
                 for raw in f:
                     line = re.sub(r"\x1b\[[0-9;]*m", "", raw.decode("utf-8", "replace")).strip()
+                    failed |= bool(FAILURE.search(line))
                     if found := re.match(r"(?:collecting[ .]*)?collected (\d+) items?", line):
                         last = int(found[1])
                         collected += last
@@ -447,16 +451,16 @@ def doubt(log: Path, command: str) -> str:
                     elif found := re.match(r"\d+ workers? \[(\d+) items?\]", line):
                         collected += int(found[1])
                     elif re.match(r"=+ test session starts =+$", line):
-                        sessions += 1
+                        orphaned |= open_session or dots        # the one before never finished
+                        open_session, dots = True, False
                         last = 0
                     elif PYTEST_LISTED.match(line):
-                        closed += 1
+                        open_session = dots = False
                         collected -= last
                         last = 0
                     elif found := PYTEST_END.match(line):
                         summaries += 1
-                        closed += 1
-                        dots = False
+                        open_session = dots = False
                         for number, word in re.findall(r"(\d+) ([a-z ]+)", found[1]):
                             word = word.strip()
                             if word in EXECUTED or word == "skipped":
@@ -489,13 +493,13 @@ def doubt(log: Path, command: str) -> str:
             return "The log could not be read back, so the result is not proven."
         unfinished |= dots
     if failed:
-        return "Tests failed, but the command still reported success."
+        return "The output shows a failure, but the command still reported success."
     if collected and results + (deselected if from_collect else 0) < collected:
         return f"{collected} tests were collected but only {results} reported a result."
     if cargo_started > cargo_ended:
         return "A Rust test program stopped before giving its result."
-    if sessions > closed or unfinished:
-        return "A pytest run started and never gave its result line."
+    if orphaned or open_session or unfinished:
+        return "A pytest run started and never gave its result line (-qq hides it: use one -q at most)."
     seen = {"pytest": summaries, "cargo": cargo_ended, "unittest": unit_ends}
     missing = [name for name in unlisted_tools(command) if not seen[name]]
     if missing:
@@ -507,7 +511,7 @@ def doubt(log: Path, command: str) -> str:
 
 def run_watched(folder: str, command: list[str] | str, name: str = "", done: list[str] | None = None,
                 key: str = "", profile: str = "", verify: str = "",
-                partial: str = "", more: bool = False) -> int:
+                partial: str = "", more: bool = False, sticky: str = "") -> int:
     """The command's output goes to a log the monitor follows; the caller only gets the outcome."""
     (DATA / "runs").mkdir(parents=True, exist_ok=True)
     run_id = secrets.token_hex(8)
@@ -518,7 +522,7 @@ def run_watched(folder: str, command: list[str] | str, name: str = "", done: lis
     key = key or f"{here}|{name}"
     # Written before the run starts, so a run that is killed can still be resumed.
     entry = {"folder": here, "name": name, "command": command, "state": tree_state(here), "done": done or [],
-             "failed": [], "exit": None, "when": time.strftime("%Y-%m-%d %H:%M"), "partial": partial}
+             "failed": [], "exit": None, "when": time.strftime("%Y-%m-%d %H:%M"), "sticky": sticky}
     original = checkpoints().get(key, {}).get("command") if done is not None else None
     if original:                                    # keep the full command, not the narrowed one
         entry["command"] = original
@@ -555,6 +559,9 @@ def run_watched(folder: str, command: list[str] | str, name: str = "", done: lis
         print("saved: `check.py resume` continues from here")
     slow = slowness.report(DATA, run_id, slowness.opaque(here, str(entry["command"]), profile), log, took, code or (2 if unproven else 0), verify)
     seen = from_monitor(log.name) or {}
+    if not code and not unproven and seen.get("state") == "unsure":
+        wrong = unproven = str(seen.get("diagnosis", {}).get("why") or "The monitor saw a failure in the output.")
+        save_checkpoint(key, dict(entry, done=[], exit=2))
     failed = seen.get("tests", {}).get("failed", 0)
     print(f"exit {code}" + (f", {failed} test(s) failed" if failed else ""))
     if unproven:

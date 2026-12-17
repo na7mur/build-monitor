@@ -88,12 +88,40 @@ class Doubt(unittest.TestCase):
         self.assertEqual(self.verdict(".. [100%]\n2 passed in 0.01s\n"), "")
         self.assertEqual(self.verdict("running 2 tests\n..\ntest result: ok. 2 passed; 0 failed\n"), "")
 
+    def test_each_session_needs_its_own_result_line(self):
+        head = "==== test session starts ====\n"
+        self.assertTrue(self.verdict(".. [100%]\n2 passed in 1s\n" + head + "collected 2 items\ntest_a.py .\n"))
+        self.assertTrue(self.verdict(head + "collected 2 items\n" + head + "2 passed in 1s\n"))
+        self.assertEqual(self.verdict((head + "collected 1 item\n==== 1 passed in 1s ====\n") * 2), "")
+
+    def test_a_swallowed_tool_failure(self):
+        for text in ("error[E0308]: mismatched types\n", "--- FAIL: TestX (0.00s)\n", "Tests:       1 failed, 2 passed\n",
+                     "     Summary [   0.1s] 3 tests run: 2 passed, 1 failed, 0 skipped\n", "npm ERR! code 1\n"):
+            self.assertTrue(self.verdict(text), text)
+        self.assertEqual(self.verdict("0 errors\nwarning: unused\n"), "")
+
     def test_listing_is_only_the_tools_own_business(self):
         self.assertTrue(self.verdict("", "python -m pytest tests && git --version"))
         self.assertTrue(self.verdict("ok\n", "pytest tests; tool --list"))
         self.assertEqual(self.verdict("pytest 8.0.0\n", "python -m pytest --version"), "")
         listed = "==== test session starts ====\ncollected 2 items\n==== 2 tests collected in 0.01s ====\n"
         self.assertEqual(self.verdict(listed, "pytest --collect-only"), "")
+
+
+class Resume(unittest.TestCase):
+    def test_no_git_is_not_a_crash(self):
+        old = os.environ.get("PATH", "")
+        os.environ["PATH"] = ""
+        try:
+            self.assertEqual(check.tree_state(tempfile.mkdtemp()), "")
+        finally:
+            os.environ["PATH"] = old
+
+    def test_a_locked_checkpoint_does_not_break_the_run(self):
+        check.DATA = Path(tempfile.mkdtemp())
+        (check.DATA / "checkpoints.json").mkdir()          # cannot be replaced
+        check.save_checkpoint("k", {"exit": 0})
+        self.assertEqual(list(check.DATA.glob("*.tmp")), [])
 
 
 class Versions(unittest.TestCase):

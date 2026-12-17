@@ -15,6 +15,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: The tag must be the version in the code
         shell: pwsh
         env:
@@ -32,7 +34,7 @@ jobs:
           if ($LASTEXITCODE) { exit 1 }
           cargo build --release --locked
           if ($LASTEXITCODE) { exit 1 }
-          python -m pip install -q pytest pytest-xdist
+          python -m pip install -q pytest==9.2.0 pytest-xdist==3.9.0
           if ($LASTEXITCODE) { exit 1 }
           python -m unittest -q test_spine
           if ($LASTEXITCODE) { exit 1 }

@@ -565,7 +565,8 @@ impl Monitor {
             let summary = run.summary[run.summary.len().saturating_sub(2)..].join(" ");
             let mut report = None;
             // A wrapped run without its receipt was killed or crashed: never a pass, whatever it printed.
-            if !run.receipted && !run.is_build && !summary.is_empty() {
+            // Words alone can prove a pass only once nothing is left running to add to them.
+            if !run.receipted && !run.is_build && !summary.is_empty() && tree.is_empty() {
                 run.state = run.verdict_from_log();
             } else {
                 run.state = RunState::Ended;

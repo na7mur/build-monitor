@@ -106,6 +106,7 @@ extern "system" {
     fn ReleaseDC(w: HANDLE, dc: HANDLE) -> i32;
     fn SetWindowRgn(w: HANDLE, region: HANDLE, redraw: i32) -> i32;
     fn SendMessageW(w: HANDLE, m: u32, wp: usize, lp: isize) -> isize;
+    fn PostMessageW(w: HANDLE, m: u32, wp: usize, lp: isize) -> i32;
     fn ReleaseCapture() -> i32;
     fn DestroyWindow(w: HANDLE) -> i32;
     fn FindWindowW(class: *const u16, title: *const u16) -> HANDLE;
@@ -539,14 +540,15 @@ pub fn watch_leave(window: HANDLE) {
 /// Closes every open window of this class (there can be several).
 pub fn shut(class: &str) {
     let class = wide(class);
-    // SAFETY: a live, terminated string; WM_CLOSE is a plain request, waited for so the next search moves on.
+    // SAFETY: a live, terminated string; WM_CLOSE is a plain request.  It is posted, then given time: a hung window cannot hang us.
     unsafe {
         for _ in 0..20 {
             let window = FindWindowW(class.as_ptr(), std::ptr::null());
             if window.is_null() {
                 break;
             }
-            SendMessageW(window, 0x0010, 0, 0);
+            PostMessageW(window, 0x0010, 0, 0);
+            std::thread::sleep(std::time::Duration::from_millis(150));
         }
     }
 }

@@ -241,7 +241,10 @@ fn plan(folder: &Path) -> Result<Value, String> {
     tests.dedup();
     if !tests.is_empty() {
         let quoted: Vec<String> = tests.iter().map(|t| format!("\"{t}\"")).collect();
-        commands.push(format!("python -m pytest -q {}", quoted.join(" ")));
+        commands.push(format!(
+            "python -m pytest --verbosity=0 {}",
+            quoted.join(" ")
+        ));
     }
     if let (false, Some(full)) = (uncovered.is_empty(), config["full"].as_str()) {
         commands = vec![full.to_string()];

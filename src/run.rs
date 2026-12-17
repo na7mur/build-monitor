@@ -94,6 +94,13 @@ mod tests {
     }
 
     #[test]
+    fn a_swallowed_compile_error_is_never_a_pass() {
+        let run = fed(&["error[E0308]: mismatched types"]);
+        assert!(run.saw_failure);
+        assert!(!fed(&["Compiling x v1.0.0", "Finished"]).saw_failure);
+    }
+
+    #[test]
     fn an_unfinished_last_line_is_not_a_clean_end() {
         let mut run = fed(&["5 passed in 1.00s"]);
         assert_eq!(run.verdict_from_log(), State::Passed);
@@ -353,6 +360,8 @@ pub struct Run {
     pub receipted: bool,
     /// The wrapper's process, so a killed one does not stay "running" for ever.
     pub wrapper: u32,
+    /// A compile error, a failed test or another tool's failure was seen in the output.
+    saw_failure: bool,
     /// Why a pass is not proven.
     doubt: String,
 }
@@ -424,6 +433,7 @@ impl Run {
             // The wrapper's own log names promise a receipt, even to a monitor that starts watching late.
             receipted: re!(r"^check-\d{8}-\d{6}-[0-9a-f]{16}$").is_match(&stem),
             wrapper: 0,
+            saw_failure: false,
             doubt: String::new(),
         }
     }
@@ -510,6 +520,10 @@ impl Run {
             self.set_time(&task, took);
         }
         self.doubt = cut(done["doubt"].as_str().unwrap_or(""), 200).to_string();
+        if code == 0 && self.doubt.is_empty() && (self.saw_failure || self.reports_failure()) {
+            self.doubt =
+                "The output shows a failure, but the command still reported success.".into();
+        }
         self.state = match code {
             0 if self.doubt.is_empty() => State::Passed,
             0 => State::Unsure,
@@ -802,6 +816,7 @@ impl Run {
 
     fn report(&mut self, line: &str, now: f64) {
         if re!(STOPS).is_match(line) {
+            self.saw_failure = true;
             self.finish(State::Stopped, now);
             let (why, next) = self.diagnose();
             let lines = self.key_lines();
@@ -877,6 +892,7 @@ impl Run {
         next: &str,
         mut lines: Vec<String>,
     ) {
+        self.saw_failure |= severity == "error" && category != "stopped";
         let step = if self.state == State::Stopped {
             self.failed_step()
         } else {

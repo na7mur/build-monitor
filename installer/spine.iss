@@ -107,7 +107,9 @@ begin
     Window := FindWindowByClassName('SpineWindow');
     if Window = 0 then
       break;
-    SendMessage(Window, $0010, 0, 0);
+    // Posted, not sent: a window that has stopped answering must not hang a silent update.
+    PostMessage(Window, $0010, 0, 0);
+    Sleep(150);
   end;
   Exe := ExpandConstant('{app}\spine.exe');
   if not FileExists(Exe) then
